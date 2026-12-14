@@ -100,7 +100,7 @@ public class InventoryController {
             @RequestBody FreezeInventoryRequest request
     ) {
 
-        return inventoryFreezeService.freeze(request);
+        throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN, "Proposal required");
     }
 
     @GetMapping("/{materialCode}")
