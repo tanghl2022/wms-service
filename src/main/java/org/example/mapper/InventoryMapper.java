@@ -38,4 +38,7 @@ public interface InventoryMapper
     Inventory selectByMaterialCodeForUpdate(
             @Param("materialCode") String materialCode
     );
+
+    @Select("SELECT location_code AS locationCode, quantity FROM wms_inventory_location WHERE material_code=#{code} ORDER BY location_code")
+    java.util.List<org.example.dto.LocationItem> locations(@Param("code") String code);
 }

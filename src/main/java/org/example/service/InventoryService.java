@@ -21,77 +21,17 @@ public class InventoryService {
      */
     public StockQueryResponse queryStock(String materialCode) {
 
-        System.out.println(
-                "[queryStock START] thread="
-                        + Thread.currentThread().getName()
-                        + " materialCode="
-                        + materialCode
-        );
-
-        try {
-            // 模拟数据库/API查询耗时
-            Thread.sleep(2000);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-
-        System.out.println(
-                "[queryStock END] thread="
-                        + Thread.currentThread().getName()
-        );
-
-        return new StockQueryResponse(
-                materialCode,
-                100
-        );
+        return new StockQueryResponse(materialCode, queryInventory(materialCode).getAvailableQty());
     }
 
-
-    /**
-     * 查询库位
-     */
     public LocationQueryResponse queryLocation(String materialCode) {
-
-        System.out.println(
-                "[queryLocation START] thread="
-                        + Thread.currentThread().getName()
-                        + " materialCode="
-                        + materialCode
-        );
-
-        try {
-            // 模拟数据库/API查询耗时
-            Thread.sleep(2000);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-
-        System.out.println(
-                "[queryLocation END] thread="
-                        + Thread.currentThread().getName()
-        );
-        List<LocationItem> list = new ArrayList();
-
-        LocationItem locationItem = new LocationItem();
-        locationItem.setLocationCode("A01-02-03");
-        locationItem.setQuantity(20);
-        list.add(locationItem);
-
-        return new LocationQueryResponse(materialCode,list);
+        queryInventory(materialCode);
+        return new LocationQueryResponse(materialCode, inventoryMapper.locations(materialCode));
     }
 
-    public InventoryDetailResponse queryInventoryDetail(
-            String materialCode) {
-
-        return new InventoryDetailResponse(
-                materialCode,
-                100,
-                0,
-                0,
-                100
-        );
+    public InventoryDetailResponse queryInventoryDetail(String materialCode) {
+        return queryInventory(materialCode);
     }
-
     public InventoryDetailResponse queryInventory(
             String materialCode) {
 
@@ -111,6 +51,10 @@ public class InventoryService {
             );
         }
 
+        if (inventory.getTotalQty() < 0 || inventory.getFrozenQty() < 0 || inventory.getReservedQty() < 0
+                || (long) inventory.getFrozenQty() + inventory.getReservedQty() > inventory.getTotalQty()) {
+            throw new WmsBusinessException("库存数量异常，请核查");
+        }
         return InventoryDetailResponse.builder()
                 .materialCode(
                         inventory.getMaterialCode()
