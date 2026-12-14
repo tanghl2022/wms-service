@@ -6,7 +6,7 @@ import lombok.Data;
 public class LocationItem {
 
     /**
-     * 库位编码
+     * 库位编码s
      */
     private String locationCode;
 
