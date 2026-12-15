@@ -26,7 +26,7 @@ public class InventoryService {
 
     public LocationQueryResponse queryLocation(String materialCode) {
         queryInventory(materialCode);
-        return new LocationQueryResponse(materialCode, inventoryMapper.locations(materialCode));
+        return new LocationQueryResponse(materialCode, inventoryMapper.locations(AccessService.current().tenant(), AccessService.current().warehouse(), materialCode));
     }
 
     public InventoryDetailResponse queryInventoryDetail(String materialCode) {
@@ -38,6 +38,8 @@ public class InventoryService {
         Inventory inventory =
                 inventoryMapper.selectOne(
                         Wrappers.<Inventory>lambdaQuery()
+                                .eq(Inventory::getTenant, AccessService.current().tenant())
+                                .eq(Inventory::getWarehouse, AccessService.current().warehouse())
                                 .eq(
                                         Inventory::getMaterialCode,
                                         materialCode

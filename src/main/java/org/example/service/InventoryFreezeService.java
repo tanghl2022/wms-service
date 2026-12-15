@@ -67,7 +67,7 @@ public class InventoryFreezeService {
          */
 
         InventoryOperation existingOperation =
-                operationMapper.selectByIdempotencyKey(
+                operationMapper.selectByIdempotencyKey(AccessService.current().tenant(), AccessService.current().warehouse(),
                         request.getIdempotencyKey()
                 );
 
@@ -107,7 +107,7 @@ public class InventoryFreezeService {
 
         Inventory inventory =
                 inventoryMapper
-                        .selectByMaterialCodeForUpdate(
+                        .selectByMaterialCodeForUpdate(AccessService.current().tenant(), AccessService.current().warehouse(),
                                 request.getMaterialCode()
                         );
 
@@ -156,8 +156,10 @@ public class InventoryFreezeService {
         );
         // 事务的重点一
         int updateCount =
-                inventoryMapper.updateById(
-                        inventory
+                inventoryMapper.update(inventory, new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<Inventory>()
+                        .eq(Inventory::getTenant, AccessService.current().tenant())
+                        .eq(Inventory::getWarehouse, AccessService.current().warehouse())
+                        .eq(Inventory::getId, inventory.getId())
                 );
 
         if (updateCount != 1) {
@@ -178,6 +180,8 @@ public class InventoryFreezeService {
         InventoryOperation operation =
                 new InventoryOperation();
 
+        operation.setTenant(AccessService.current().tenant());
+        operation.setWarehouse(AccessService.current().warehouse());
         operation.setIdempotencyKey(
                 request.getIdempotencyKey()
         );
@@ -281,6 +285,8 @@ public class InventoryFreezeService {
 
         return inventoryMapper.selectOne(
                 new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<Inventory>()
+                        .eq(Inventory::getTenant, AccessService.current().tenant())
+                        .eq(Inventory::getWarehouse, AccessService.current().warehouse())
                         .eq(
                                 Inventory::getMaterialCode,
                                 materialCode

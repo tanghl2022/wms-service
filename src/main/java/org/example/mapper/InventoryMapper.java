@@ -32,13 +32,13 @@ public interface InventoryMapper
                 create_time,
                 update_time
             FROM wms_inventory
-            WHERE material_code = #{materialCode}
+            WHERE tenant=#{tenant} AND warehouse=#{warehouse} AND material_code = #{materialCode}
             FOR UPDATE
             """)
     Inventory selectByMaterialCodeForUpdate(
-            @Param("materialCode") String materialCode
+            @Param("tenant") String tenant, @Param("warehouse") String warehouse, @Param("materialCode") String materialCode
     );
 
-    @Select("SELECT location_code AS locationCode, quantity FROM wms_inventory_location WHERE material_code=#{code} ORDER BY location_code")
-    java.util.List<org.example.dto.LocationItem> locations(@Param("code") String code);
+    @Select("SELECT location_code AS locationCode, quantity FROM wms_inventory_location WHERE tenant=#{tenant} AND warehouse=#{warehouse} AND material_code=#{code} ORDER BY location_code")
+    java.util.List<org.example.dto.LocationItem> locations(@Param("tenant") String tenant, @Param("warehouse") String warehouse, @Param("code") String code);
 }

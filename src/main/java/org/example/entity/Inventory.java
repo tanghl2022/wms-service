@@ -16,6 +16,8 @@ import java.time.LocalDateTime;
 @Data
 @TableName("wms_inventory")
 public class Inventory {
+    private String tenant;
+    private String warehouse;
 
     /**
      * 主键。

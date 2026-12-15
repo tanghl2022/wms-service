@@ -27,10 +27,10 @@ public interface InventoryOperationMapper
                 create_time,
                 update_time
             FROM wms_inventory_operation
-            WHERE idempotency_key = #{idempotencyKey}
+            WHERE tenant=#{tenant} AND warehouse=#{warehouse} AND idempotency_key = #{idempotencyKey}
             LIMIT 1
             """)
     InventoryOperation selectByIdempotencyKey(
-            @Param("idempotencyKey") String idempotencyKey
+            @Param("tenant") String tenant, @Param("warehouse") String warehouse, @Param("idempotencyKey") String idempotencyKey
     );
 }
