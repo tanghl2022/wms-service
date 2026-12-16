@@ -73,9 +73,9 @@ public class OperationsController {
     @GetMapping("/proposals")
     public Object proposals(@RequestHeader("Authorization") String auth) {
         var p=user(auth,"inventory:read");
-        boolean reviewer=p.role().equals("approver");
+        boolean reviewer=p.permissions().contains("freeze:approve");
         p.require(reviewer?"freeze:approve":"freeze:request");
-        if(!reviewer && !p.role().equals("operator")) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+
         return db.query("""
             SELECT proposal_id,requester,material,qty,status,expires_at,reviewer,remark FROM wms_freeze_proposal
             WHERE tenant=? AND warehouse=? AND (? OR requester=?) ORDER BY created_at DESC LIMIT 100

@@ -1,0 +1,209 @@
+package org.example.service;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+import java.util.*;
+import java.time.LocalDate;
+
+@Service
+public class DocumentService {
+    private final NamedParameterJdbcTemplate db;
+
+    public DocumentService(NamedParameterJdbcTemplate db) { this.db=db; }
+
+    private static final String ORDERS = """
+        SELECT a.order_no doc,a.material,a.business_day AS day,a.expected planned,a.actual actual,
+               CASE WHEN a.completed_day IS NOT NULL THEN 'DONE'
+                    WHEN a.kind='outbound' AND i.material_code IS NULL THEN 'UNKNOWN'
+                    WHEN a.kind='outbound' AND a.expected-a.actual>i.total_qty-i.reserved_qty-i.frozen_qty+coalesce(h.qty,0) THEN 'SHORT'
+                    ELSE 'OPEN' END state,
+               coalesce(d.lot,'') lot,
+               concat_ws(' · ',d.step,'应完成 '||a.due_day,
+                   CASE WHEN a.completed_day IS NOT NULL THEN '完成于 '||a.completed_day
+                        WHEN a.kind='inbound' THEN '待收 '||greatest(a.expected-a.actual,0)||' 件'
+                        WHEN i.material_code IS NULL THEN '无总账，不能判断缺货'
+                        ELSE '待发 '||greatest(a.expected-a.actual,0)||' 件，可用 '||(i.total_qty-i.reserved_qty-i.frozen_qty)
+                          ||' 件，本单预占 '||coalesce(h.qty,0)||' 件，缺口 '
+                          ||greatest(0::bigint,a.expected::bigint-a.actual-(i.total_qty-i.reserved_qty-i.frozen_qty)-coalesce(h.qty,0))||' 件' END,
+                   CASE WHEN a.completed_day IS NULL AND a.due_day<current_date THEN '已超期' END,
+                   CASE WHEN a.completed_day IS NULL THEN coalesce(nullif(d.blocker,''),'未登记其他阻塞原因') END) evidence,
+               a.business_day::timestamptz stamp
+        FROM wms_activity a
+        LEFT JOIN wms_order_detail d USING(tenant,warehouse,kind,order_no,material)
+        LEFT JOIN wms_inventory i ON i.tenant=a.tenant AND i.warehouse=a.warehouse AND i.material_code=a.material
+        LEFT JOIN wms_reservation h ON h.tenant=a.tenant AND h.warehouse=a.warehouse AND h.kind=a.kind
+             AND h.order_no=a.order_no AND h.material=a.material AND h.released IS NULL
+        WHERE a.tenant=:t AND a.warehouse=:w AND a.kind=:type
+        UNION ALL
+        SELECT id::text,material,created::date,qty,CASE WHEN state='DONE' THEN qty ELSE 0 END,
+            CASE WHEN state='PENDING' THEN 'OPEN' ELSE state END,lot,
+            concat('仓内作业 · ',box,' / ',slot,' · ',CASE WHEN state='PENDING' AND created<=now()-interval '24 hours'
+                THEN '申请已过期，需驳回重提' WHEN state='PENDING' THEN '等待人工复核' WHEN state='DONE' THEN '已过账' ELSE '已驳回' END), created
+        FROM wms_job WHERE tenant=:t AND warehouse=:w AND kind=:job
+        """;
+
+    private static final String HOLDS = """
+        SELECT h.order_no doc,h.material,h.created::date AS day,a.expected planned,h.qty actual,
+               CASE WHEN h.released IS NULL THEN 'HELD' ELSE 'RELEASED' END state,'' lot,
+               concat('订单计划 ',a.expected,' 件，已发 ',a.actual,' 件',
+               CASE WHEN h.released IS NOT NULL THEN '，释放于 '||h.released::text
+                    WHEN a.completed_day IS NOT NULL THEN '，已完成仍有预占，请核实' ELSE '，有效预占' END) evidence,h.created stamp
+        FROM wms_reservation h JOIN wms_activity a USING(tenant,warehouse,kind,order_no,material)
+        WHERE h.tenant=:t AND h.warehouse=:w
+        """;
+
+    private static final String EVENTS = """
+        SELECT event_id,material,lot,occurred,kind,order_no,source_cell,target_cell,qty
+        FROM wms_lot_event WHERE tenant=:t AND warehouse=:w
+        UNION ALL
+        SELECT x.job::text,x.material,j.lot,x.posted,j.kind,x.job::text,
+            CASE WHEN j.kind<>'IN' THEN x.source_cell END,
+            CASE WHEN j.kind='IN' THEN x.source_cell ELSE x.target_cell END,j.qty
+        FROM wms_movement x JOIN wms_job j ON x.tenant=j.tenant AND x.warehouse=j.warehouse AND x.job=j.id
+        WHERE x.tenant=:t AND x.warehouse=:w AND j.kind IN ('IN','OUT','MOVE')
+        """;
+
+    private static final String BATCHES = """
+        SELECT order_no doc,material,occurred::date AS day,NULL::int planned,qty actual,kind state,lot,
+               concat_ws(' ',to_char(occurred,'YYYY-MM-DD HH24:MI:SS'),
+                   CASE kind WHEN 'IN' THEN '入库' WHEN 'MOVE' THEN '移库' ELSE '出库' END,
+                   coalesce(source_cell,'仓外'),'→',coalesce(target_cell,'仓外')) evidence,occurred stamp
+        FROM events
+        UNION ALL
+        SELECT '快照',l.material_code,l.received_on,NULL,l.qty,'SNAPSHOT',l.lot_no,
+               '批次快照登记收货日期，缺少对应入库流水，不能还原完整路径',l.received_on::timestamptz
+        FROM wms_health_lot l WHERE l.tenant=:t AND l.warehouse=:w AND l.business_day=current_date
+          AND NOT EXISTS(SELECT FROM events e WHERE e.material=l.material_code AND e.lot=l.lot_no AND e.kind='IN')
+        UNION ALL
+        SELECT '现存',s.material,NULL,NULL,s.qty,'CURRENT',s.lot,
+               concat('当前记录 ',b.cell,' · ',s.box,' / ',s.slot,'，不能据此推断入库时间'),NULL
+        FROM wms_box_slot s JOIN wms_box b USING(tenant,warehouse,box)
+        WHERE s.tenant=:t AND s.warehouse=:w
+        """;
+
+    private static final String TRANSFERS = """
+        SELECT r.id::text doc,r.material,r.business_day AS day,r.qty planned,
+               CASE WHEN o.status='DONE' THEN r.qty END actual,coalesce(o.status,r.status) state,'' lot,
+               concat_ws(' · ',r.source_id||' → '||r.warehouse,
+                 CASE WHEN r.status='PENDING' AND r.business_day<current_date THEN '等待复核，已跨业务日，需重新核实申请'
+                      WHEN r.status='PENDING' THEN '仍在等待独立审批，尚未生成执行单'
+                      WHEN r.status='REJECTED' THEN '申请已驳回'
+                      WHEN o.status='READY' THEN '已批准，待执行，未记录执行完成或具体阻塞原因'
+                      WHEN o.status='DONE' THEN '已完成'
+                      WHEN o.request_id IS NULL THEN '缺少执行单，请核查'
+                      ELSE '执行状态 '||o.status END,
+                   nullif(r.remark,'')) evidence,r.created stamp
+        FROM wms_transfer_request r LEFT JOIN wms_transfer_order o ON o.request_id=r.id
+        WHERE r.tenant=:t AND r.warehouse=:w AND (:review OR r.requester=:actor)
+          AND EXISTS(SELECT FROM sys_user_role a JOIN sys_warehouse b ON b.tenant=a.tenant AND b.id=a.warehouse
+             WHERE a.tenant=r.tenant AND a.warehouse=r.source_id AND a.user_id=:actor AND a.role_id=:role AND b.enabled)
+        """;
+
+    private static final String COUNTS = """
+        SELECT c.doc,c.material,c.day,c.planned,c.actual,
+            CASE WHEN e.refs IS NULL THEN 'UNKNOWN' ELSE 'CLUE' END state,coalesce(c.lot,'') lot,
+            concat_ws(' · ','实盘减账面 '||(c.actual-c.planned)||' 件',c.cell,
+                CASE WHEN c.started IS NULL OR c.finished IS NULL OR c.cell IS NULL THEN '缺少盘点起止或库位，无法关联'
+                     WHEN e.refs IS NULL THEN '时段内没有匹配的入出库记录'
+                     ELSE '同期流水 '||e.refs||'，净变动 '||e.net||' 件，'
+                          ||CASE WHEN e.net=c.actual-c.planned THEN '与差异同量，仅为线索，需核对截账时间'
+                          ELSE '无法单独解释差异，需复核' END END) evidence,c.stamp
+        FROM (
+            SELECT a.order_no doc,a.material,a.business_day AS day,a.expected planned,a.actual,d.lot,d.cell,
+                   d.count_started started,d.count_finished finished,a.business_day::timestamptz stamp
+            FROM wms_activity a LEFT JOIN wms_order_detail d USING(tenant,warehouse,kind,order_no,material)
+            WHERE a.tenant=:t AND a.warehouse=:w AND a.kind='counting' AND a.completed_day IS NOT NULL AND a.expected<>a.actual
+            UNION ALL
+            SELECT j.id::text,j.material,j.decided::date,j.before_qty,j.qty,j.lot,x.source_cell,
+                   NULL,NULL,j.decided::timestamptz FROM wms_job j JOIN wms_movement x
+                   ON x.tenant=j.tenant AND x.warehouse=j.warehouse AND x.job=j.id
+            WHERE j.tenant=:t AND j.warehouse=:w AND j.kind='COUNT' AND j.before_qty<>j.qty
+        ) c LEFT JOIN LATERAL (
+            SELECT string_agg(order_no||CASE WHEN kind='IN' THEN ' 入' ELSE ' 出' END||qty,'、' ORDER BY occurred) refs,
+                   sum(CASE WHEN kind='IN' THEN qty ELSE -qty END) net
+            FROM events WHERE material=c.material AND (c.lot IS NULL OR lot=c.lot)
+            AND occurred BETWEEN c.started AND c.finished
+            AND ((kind='IN' AND target_cell=c.cell) OR (kind='OUT' AND source_cell=c.cell))
+        ) e ON true
+        """;
+
+    public record Query(String q,String doc,String material,String lot,String state,LocalDate from,LocalDate to,Integer page,Boolean asc) {}
+    public record Page(String warehouse,LocalDate day,String summary,long total,List<Map<String,Object>> rows) {}
+
+    @Transactional(readOnly=true,isolation=Isolation.REPEATABLE_READ)
+    public Page search(String kind,Query query){
+        var p=AccessService.current();
+        p.require("inventory:read");
+        var args=new HashMap<String,Object>();
+        args.put("t",p.tenant());
+        args.put("w",p.warehouse());
+        args.put("actor",p.user());
+        args.put("role",p.role());
+        boolean review=p.permissions().contains("transfer:approve");
+        args.put("review",review);
+        String sql=switch(kind){
+            case "receipts","shipments" -> {
+                args.put("type",kind.equals("receipts")?"inbound":"outbound");
+                args.put("job",kind.equals("receipts")?"IN":"OUT");
+                yield ORDERS;
+            }
+            case "holds" -> HOLDS;
+            case "batches" -> BATCHES;
+            case "transferlog" -> {
+                if(!review) p.require("transfer:request");
+                yield TRANSFERS;
+            }
+            case "counts" -> COUNTS;
+            default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        };
+        int page=query.page==null?1:query.page;
+        if(page<1 || page>100000 || (query.from!=null && query.to!=null && query.from.isAfter(query.to)))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        StringBuilder where=new StringBuilder(" WHERE true");
+        for(String key:List.of("q","doc","material","lot","state")){
+            String v=switch(key){case "q"->query.q;case "doc"->query.doc;case "material"->query.material;case "lot"->query.lot;default->query.state;};
+            if(v==null || v.isBlank()) continue;
+            if(v.length()>128) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+            args.put(key,v.strip());
+            if(key.equals("q")) where.append(" AND strpos(lower(concat_ws(' ',doc,material,lot)),lower(:q))>0");
+            else if(key.equals("state") && v.equals("OUTSTANDING")) where.append(" AND state IN ('PENDING','APPROVED','READY')");
+            else if(key.equals("state") && v.equals("UNFINISHED")) where.append(" AND state IN ('OPEN','SHORT','UNKNOWN')");
+            else where.append(" AND ").append(key).append("=:").append(key);
+        }
+        if(query.from!=null){where.append(" AND day>=:start");args.put("start",query.from);}
+        if(query.to!=null){where.append(" AND day<=:stop");args.put("stop",query.to);}
+        args.put("offset",20*(page-1));
+        String cte=Set.of("counts","batches").contains(kind)?"WITH events AS NOT MATERIALIZED ("+EVENTS+") ":"";
+        String base=cte+"SELECT *,count(*) OVER() AS matches FROM ("+sql+") records"+where;
+        boolean asc=Boolean.TRUE.equals(query.asc);
+        var rows=db.queryForList(base+" ORDER BY stamp "+(asc?"ASC":"DESC")+" NULLS LAST,doc,material,lot,evidence LIMIT 20 OFFSET :offset",args);
+        long total=rows.isEmpty()?0:((Number)rows.get(0).get("matches")).longValue();
+        String summary=switch(kind){
+            case "receipts" -> "按业务日和订单物料行统计；超期不等于已查明原因。";
+            case "shipments" -> "按单行独立测算，待发量对比当前可用量加本单有效预占，不承诺多单同时满足。";
+            case "counts" -> "仅比对已完成盘点及同物料、同库位盘点时段内的出入流水，不能认定因果。";
+            case "batches" -> "按已登记的事件和现存记录展示。快照不证明中间流转，缺失节点不推断。";
+            case "transferlog" -> "仅当前接收仓及有权查看的来源仓。审批通过不代表已经执行。";
+            default -> "按有效预占明细核对，已释放数量不计入占用。";
+        };
+        if(kind.equals("holds") && args.containsKey("material")){
+            var inventory=db.queryForList("""
+                SELECT i.reserved_qty,coalesce(sum(h.qty),0) linked
+                FROM wms_inventory i LEFT JOIN wms_reservation h
+                  ON i.tenant=h.tenant AND i.warehouse=h.warehouse AND i.material_code=h.material AND h.released IS NULL
+                WHERE i.tenant=:t AND i.warehouse=:w AND i.material_code=:material GROUP BY i.reserved_qty
+                """,args);
+            if(inventory.isEmpty()) summary="物料未建账，无法核对。";
+            else {
+                long held=((Number)inventory.get(0).get("reserved_qty")).longValue();
+                long linked=((Number)inventory.get(0).get("linked")).longValue();
+                summary=args.get("material")+" 总账预占 "+held+" 件，全部有效订单明细 "+linked+" 件，差额 "+(held-linked)+" 件。"
+                        +(held==linked?"":"明细与总账未对齐，不能推断缺失订单。");
+            }
+        }
+        return new Page(p.warehouse(),LocalDate.now(),summary,total,rows);
+    }
+}

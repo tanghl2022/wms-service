@@ -57,7 +57,9 @@ public class ProposalController {
 
     @PostMapping("/inspect")
     public Map<String,Object> inspect(@RequestBody Envelope body) {
-        Command c = verify("inspect", body);
+        return inspectCommand(verify("inspect", body));
+    }
+    public Map<String,Object> inspectCommand(Command c) {
         check("approver".equals(c.role) || "operator".equals(c.role));
         var rows = db.queryForList("SELECT * FROM wms_freeze_proposal WHERE tenant=? AND warehouse=? AND proposal_id=?",c.tenant,c.warehouse,c.id);
         check(rows.size()==1);
@@ -71,7 +73,11 @@ public class ProposalController {
     @PostMapping("/{action:create|decide}")
     @Transactional
     public Map<String,String> execute(@PathVariable("action") String action, @RequestBody Envelope body) {
-        Command c = verify(action, body);
+        return executeCommand(action,verify(action,body));
+    }
+
+    @Transactional
+    public Map<String,String> executeCommand(String action, Command c) {
         boolean create = action.equals("create");
         check(create ? "operator".equals(c.role) && c.qty>0 && c.material!=null &&
                 c.material.matches("[A-Za-z0-9_-]{1,64}") :
