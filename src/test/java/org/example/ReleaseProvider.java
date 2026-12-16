@@ -16,7 +16,7 @@ public class ReleaseProvider {
                 "--spring.datasource.driver-class-name=org.h2.Driver",
                 "--wms.advice.token=" + token,
                 "--spring.sql.init.mode=always",
-                "--spring.sql.init.schema-locations=classpath:db/release/V6_fresh.sql,classpath:db/release/V7_admin.sql,classpath:db/release/V8_knowledge.sql",
+                "--spring.sql.init.schema-locations=classpath:db/release/V6_fresh.sql,classpath:db/release/V7_admin.sql,classpath:db/release/V8_knowledge.sql,classpath:db/release/V9_health.sql,classpath:db/release/V10_history.sql,classpath:db/release/V11_knowledge_access.sql,classpath:db/release/V14_operations.sql",
                 lab ? "--wms.tenant=lab" : "--wms.tenant=T",lab ? "--wms.warehouse=demo" : "--wms.warehouse=W","--wms.proposal.key="+(lab?"":"x".repeat(32)),
                 "--logging.level.root=WARN")) {
             var db = ctx.getBean(JdbcTemplate.class);
@@ -49,6 +49,7 @@ public class ReleaseProvider {
                 db.update("insert into wms_sop values(?,?,'FREEZE',1,'冻结核查','先核对冻结记录和业务单据。解除冻结须经审批。',true)", tenant, warehouse);
                 db.update("insert into wms_sop values(?,?,'SUPPLY',2,'补货复核','先核查有效在途和到货前缺口，再由采购员复核计划。',true)", tenant, warehouse);
             }
+            if(lab) ctx.getBean(org.example.service.RiskMonitor.class).scan();
             int port = ((ServletWebServerApplicationContext) ctx).getWebServer().getPort();
             System.out.println("PROVIDER_PORT=" + port);
             Thread.sleep(lab ? 14400000L : 90000L);

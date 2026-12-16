@@ -21,11 +21,13 @@ public class InventoryHealth {
     public record Risk(String code, int available, int demand30, int firstDay, long peakGap,
                        String priority, List<Receipt> orders) {}
     public record Report(String tenant, String warehouse, String day, String version, List<?> rows) {}
+    private final HealthData data;
     private final String file;
     private final ObjectMapper json;
 
-    public InventoryHealth(ObjectMapper mapper, @Value("${wms.health.file:}") String file) {
+    public InventoryHealth(HealthData data, ObjectMapper mapper, @Value("${wms.health.file:}") String file) {
         this.file = file;
+        this.data = data;
         json = mapper.copy().enable(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
                 DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES, DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
                 DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT);
@@ -83,16 +85,31 @@ public class InventoryHealth {
 
     public Report query(String target, boolean aging) throws java.io.IOException {
         var actor = AccessService.current();
-        String tenant = actor.tenant(), warehouse = actor.warehouse();
+        check(actor.warehouse().equals(target));
+        Snapshot s=snapshot(actor.tenant(),target);
+        return report(s,aging);
+    }
+
+    Snapshot snapshot(String tenant,String warehouse) throws java.io.IOException {
         String source = file.replace("{tenant}", tenant).replace("{warehouse}", warehouse);
-        check(!file.isBlank() && !tenant.isBlank() && warehouse.equals(target));
-        Snapshot s = json.readValue(Path.of(source).toFile(), Snapshot.class);
+        Snapshot s;
+        if(file.isBlank()) {
+            var current=data.load(tenant,warehouse,LocalDate.now());
+            try {
+                byte[] digest=java.security.MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(current));
+                s=new Snapshot(tenant,warehouse,current.day,HexFormat.of().formatHex(digest),current.items);
+            } catch(java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+        } else s=json.readValue(Path.of(source).toFile(),Snapshot.class);
         check(tenant.equals(s.tenant) && warehouse.equals(s.warehouse) && LocalDate.now().toString().equals(s.day)
             && !s.version.isBlank() && !s.items.isEmpty() && s.items.stream().map(Item::code).distinct().count() == s.items.size());
+        return s;
+    }
+
+    static Report report(Snapshot s,boolean aging) {
         List<?> rows = aging ? s.items.stream().map(InventoryHealth::aging)
                 .sorted(Comparator.comparing(Aging::slowValue).reversed()).toList()
             : s.items.stream().map(InventoryHealth::risk).sorted(Comparator.comparing(Risk::priority)
                 .thenComparingInt(Risk::firstDay)).toList();
-        return new Report(tenant, warehouse, s.day, s.version, rows);
+        return new Report(s.tenant, s.warehouse, s.day, s.version, rows);
     }
 }

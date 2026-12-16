@@ -58,12 +58,13 @@ public class ReleaseTest {
                 "--spring.datasource.driver-class-name=org.h2.Driver",
                 "--spring.sql.init.mode=always",
                 "--wms.advice.token=isolated",
-                "--spring.sql.init.schema-locations=classpath:db/release/V6_fresh.sql,classpath:db/release/V7_admin.sql,classpath:db/release/V8_knowledge.sql",
+                "--spring.sql.init.schema-locations=classpath:db/release/V6_fresh.sql,classpath:db/release/V7_admin.sql,classpath:db/release/V8_knowledge.sql,classpath:db/release/V9_health.sql,classpath:db/release/V10_history.sql,classpath:db/release/V11_knowledge_access.sql,classpath:db/release/V14_operations.sql",
                 "--wms.tenant=T","--wms.warehouse=W","--wms.proposal.key="+"x".repeat(32),
                 "--logging.level.root=WARN")) {
             var db = ctx.getBean(JdbcTemplate.class);
             AdminChecks.run(ctx);
             KnowledgeChecks.run(ctx);
+            IterationChecks.run(ctx);
             String tenant="T", warehouse="W";
             AccessFixture.setup(db,tenant,warehouse);
             AccessFixture.setup(db,"B","W");

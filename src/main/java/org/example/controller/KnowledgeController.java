@@ -51,16 +51,23 @@ public class KnowledgeController {
                     """,(r,i)->Map.of("kind",r.getString(1),"total",r.getLong(2),
                         "matched",r.getLong(3),"hits",r.getLong(4)),t,w);
             }
+            case "roles" -> {
+                return db.queryForList("SELECT id FROM sys_role WHERE tenant=? ORDER BY id",String.class,t);
+            }
             case "bases" -> {
                 return db.query("SELECT base_id,enabled FROM kb_base WHERE tenant=? AND warehouse=? ORDER BY base_id",
-                    (r,i)->Map.of("base",r.getString(1),"enabled",r.getBoolean(2)),t,w);
+                    (r,i)->Map.of("base",r.getString(1),"enabled",r.getBoolean(2),"roles",
+                        db.queryForList("SELECT role_id FROM kb_reader WHERE tenant=? AND warehouse=? AND base_id=?",String.class,t,w,r.getString(1))),t,w);
             }
             case "corpus" -> {
                 return db.query("""
                     SELECT v.base_id,title,rev,body FROM kb_version v JOIN kb_base b
                     ON b.tenant=v.tenant AND b.warehouse=v.warehouse AND b.base_id=v.base_id
                     WHERE v.tenant=? AND v.warehouse=? AND b.enabled AND state='live'
-                    AND (?='' OR v.base_id=?) ORDER BY v.base_id,title
+                    AND (?='' OR v.base_id=?)
+                    AND ( ? OR NOT EXISTS(SELECT 1 FROM kb_reader k WHERE k.tenant=v.tenant AND k.warehouse=v.warehouse AND k.base_id=v.base_id)
+                    OR EXISTS(SELECT 1 FROM kb_reader k WHERE k.tenant=v.tenant AND k.warehouse=v.warehouse AND k.base_id=v.base_id AND k.role_id=?))
+                    ORDER BY v.base_id,title
                     """,(r,i)->{
                         var chunks=json.createArrayNode();
                         int n=0;
@@ -69,7 +76,7 @@ public class KnowledgeController {
                             if(c.path("enabled").asBoolean()) chunks.add(mapChunk(c,n));
                         }
                         return Map.of("base",r.getString(1),"title",r.getString(2),"rev",r.getInt(3),"chunks",chunks);
-                    },t,w,data.path("base").asText(""),data.path("base").asText(""));
+                    },t,w,data.path("base").asText(""),data.path("base").asText(""),p.permissions().contains("admin:knowledge"),p.role());
             }
         }
         String base=data.path("base").asText("").strip();
@@ -79,6 +86,17 @@ public class KnowledgeController {
             return Map.of("ok",true);
         }
         check(!db.queryForList("SELECT base_id FROM kb_base WHERE tenant=? AND warehouse=? AND base_id=? FOR UPDATE",t,w,base).isEmpty());
+        if(action.equals("acl")) {
+            var roles=data.path("roles");
+            check(roles.isArray() && roles.size()<=200);
+            db.update("DELETE FROM kb_reader WHERE tenant=? AND warehouse=? AND base_id=?",t,w,base);
+            for(var role:roles) {
+                check(role.isTextual() && db.update("""
+                    INSERT INTO kb_reader SELECT tenant,?,?,id FROM sys_role WHERE tenant=? AND id=?
+                    """,w,base,t,role.asText())==1);
+            }
+            return Map.of("ok",true);
+        }
         if(action.equals("toggle")) {
             check(data.path("enabled").isBoolean());
             db.update("UPDATE kb_base SET enabled=? WHERE tenant=? AND warehouse=? AND base_id=?",data.get("enabled").asBoolean(),t,w,base);

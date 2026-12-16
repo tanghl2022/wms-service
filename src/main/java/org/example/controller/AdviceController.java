@@ -13,15 +13,17 @@ import org.springframework.web.server.ResponseStatusException;
 @RestController
 @RequestMapping("/api/wms/advice")
 public class AdviceController {
+    private final org.example.service.DecisionService decisions;
     private final JdbcTemplate db;
     private final org.example.service.InventoryHealth health;
     private final String token;
     private final org.example.service.ReplenishmentService replenishment;
 
-    public AdviceController(org.example.service.InventoryHealth health, JdbcTemplate db, @Value("${wms.advice.token:}") String token,
+    public AdviceController(org.example.service.DecisionService decisions, org.example.service.InventoryHealth health, JdbcTemplate db, @Value("${wms.advice.token:}") String token,
                             org.example.service.ReplenishmentService replenishment) {
         this.replenishment = replenishment;
         this.db = db;
+        this.decisions = decisions;
         this.health = health;
         this.token = token;
     }
@@ -44,6 +46,15 @@ public class AdviceController {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         }
     }
+    @GetMapping("/decisions/{warehouse}")
+    public Object decisions(@PathVariable String warehouse,@RequestHeader("Authorization") String auth) {
+        authorize(auth);
+        try { return decisions.analyze(warehouse); }
+        catch(java.io.IOException | IllegalArgumentException | ArithmeticException ex) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+        }
+    }
+
     @GetMapping("/access/self")
     public org.example.service.AccessService.Profile profile(@RequestHeader(value="Authorization", defaultValue="") String authorization) {
         authorize(authorization);
