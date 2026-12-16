@@ -16,17 +16,22 @@ public class DecisionService {
     }
     public record Offer(String warehouse,long quantity) {}
     public record Plan(String code,BigDecimal value,long gap,List<Offer> offers,long remaining,
-                       BigDecimal cost30,String category,Integer safety,Long safetyGap,Scenarios scenarios) {}
+                       BigDecimal cost30,String category,Integer safety,Long safetyGap,Scenarios scenarios,List<Delay> delayCurve) {}
+    public record Delay(long gap,long transferGap) {}
     public record Scenarios(long demand7,long noOrdersGap,long expeditedGap,long delayedGap,long delayedTransferGap) {}
 
-    public static Scenarios scenarios(Item i,List<Receipt> orders,long transfer) {
+    public static Scenarios scenarios(Item i,List<Receipt> orders,Delay twoDays) {
         long demand=(7L*i.demand30()+29)/30;
         long uncovered=Math.max(0,demand-i.available());
         long incoming=orders.stream().mapToLong(Receipt::quantity).sum();
-        var late=orders.stream().map(r->new Receipt(r.orderNo(),r.day()+2,r.quantity(),true)).toList();
+        return new Scenarios(demand,uncovered,Math.max(0,uncovered-incoming),twoDays.gap(),twoDays.transferGap());
+    }
+
+    public static Delay delay(Item i,List<Receipt> orders,long transfer,int days) {
+        var late=orders.stream().map(r->new Receipt(r.orderNo(),r.day()+days,r.quantity(),true)).toList();
         long delayed=risk(new Item(i.code(),i.available(),i.outbound30(),i.outboundCost30(),
             i.stockValueSum30(),i.demand30(),i.lots(),late)).peakGap();
-        return new Scenarios(demand,uncovered,Math.max(0,uncovered-incoming),delayed,Math.max(0,delayed-transfer));
+        return new Delay(delayed,Math.max(0,delayed-transfer));
     }
 
     public static Map<String,String> classify(List<Item> items) {
@@ -97,8 +102,11 @@ public class DecisionService {
             var amount=item.lots().stream().map(l->l.unitCost().multiply(BigDecimal.valueOf(l.quantity())))
                 .reduce(BigDecimal.ZERO,BigDecimal::add);
             Integer floor=levels.get(item.code());
+            var curve=new ArrayList<Delay>();
+            for(int days=1;days<=7;days++)
+                curve.add(delay(item,baseline.orders(),gap-remaining,days));
             rows.add(new Plan(item.code(),amount,gap,offers,remaining,item.outboundCost30(),classes.get(item.code()),
-                floor,floor==null?null:Math.max(0L,(long)floor-item.available()),scenarios(item,baseline.orders(),gap-remaining)));
+                floor,floor==null?null:Math.max(0L,(long)floor-item.available()),scenarios(item,baseline.orders(),curve.get(1)),curve));
         }
         return new Result(p.tenant(),target,main.day(),main.version(),rows,missing);
     }

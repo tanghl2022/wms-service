@@ -50,7 +50,10 @@ public class ReleaseTest {
         assertEquals(3, risk.firstDay());
         assertEquals(1, risk.peakGap());
         assertEquals(new org.example.service.DecisionService.Scenarios(7,5,0,3,2),
-            org.example.service.DecisionService.scenarios(item,risk.orders(),1));
+            org.example.service.DecisionService.scenarios(item,risk.orders(),
+                org.example.service.DecisionService.delay(item,risk.orders(),1,2)));
+        assertEquals(2, org.example.service.DecisionService.delay(item,risk.orders(),1,1).gap());
+        assertEquals(4, org.example.service.DecisionService.delay(item,risk.orders(),1,7).transferGap());
         var fractional = new org.example.service.InventoryHealth.Item("M", 1, 1, java.math.BigDecimal.TEN,
             java.math.BigDecimal.TEN, 8, lots, java.util.List.of());
         assertEquals(0, org.example.service.InventoryHealth.aging(fractional).slowQty());
