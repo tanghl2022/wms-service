@@ -16,20 +16,20 @@ public class DocumentService {
 
     private static final String ORDERS = """
         SELECT a.order_no doc,a.material,a.business_day AS day,a.expected planned,a.actual actual,
-               CASE WHEN a.completed_day IS NOT NULL THEN 'DONE'
+               CASE WHEN d.cancelled_at IS NOT NULL THEN 'CANCELLED' WHEN a.completed_day IS NOT NULL THEN 'DONE'
                     WHEN a.kind='outbound' AND i.material_code IS NULL THEN 'UNKNOWN'
                     WHEN a.kind='outbound' AND a.expected-a.actual>i.total_qty-i.reserved_qty-i.frozen_qty+coalesce(h.qty,0) THEN 'SHORT'
                     ELSE 'OPEN' END state,
                coalesce(d.lot,'') lot,
                concat_ws(' · ',d.step,'应完成 '||a.due_day,
-                   CASE WHEN a.completed_day IS NOT NULL THEN '完成于 '||a.completed_day
+                   CASE WHEN d.cancelled_at IS NOT NULL THEN '撤销于 '||d.cancelled_at WHEN a.completed_day IS NOT NULL THEN '完成于 '||a.completed_day
                         WHEN a.kind='inbound' THEN '待收 '||greatest(a.expected-a.actual,0)||' 件'
                         WHEN i.material_code IS NULL THEN '无总账，不能判断缺货'
                         ELSE '待发 '||greatest(a.expected-a.actual,0)||' 件，可用 '||(i.total_qty-i.reserved_qty-i.frozen_qty)
                           ||' 件，本单预占 '||coalesce(h.qty,0)||' 件，缺口 '
                           ||greatest(0::bigint,a.expected::bigint-a.actual-(i.total_qty-i.reserved_qty-i.frozen_qty)-coalesce(h.qty,0))||' 件' END,
-                   CASE WHEN a.completed_day IS NULL AND a.due_day<current_date THEN '已超期' END,
-                   CASE WHEN a.completed_day IS NULL THEN coalesce(nullif(d.blocker,''),'未登记其他阻塞原因') END) evidence,
+                   CASE WHEN d.cancelled_at IS NULL AND a.completed_day IS NULL AND a.due_day<current_date THEN '已超期' END,
+                   CASE WHEN d.cancelled_at IS NULL AND a.completed_day IS NULL THEN coalesce(nullif(d.blocker,''),'未登记其他阻塞原因') END) evidence,
                a.business_day::timestamptz stamp
         FROM wms_activity a
         LEFT JOIN wms_order_detail d USING(tenant,warehouse,kind,order_no,material)
@@ -38,11 +38,11 @@ public class DocumentService {
              AND h.order_no=a.order_no AND h.material=a.material AND h.released IS NULL
         WHERE a.tenant=:t AND a.warehouse=:w AND a.kind=:type
         UNION ALL
-        SELECT id::text,material,created::date,qty,CASE WHEN state='DONE' THEN qty ELSE 0 END,
+        SELECT coalesce('TR-'||transfer_id,id::text),material,created::date,qty,CASE WHEN state='DONE' THEN qty ELSE 0 END,
             CASE WHEN state='PENDING' THEN 'OPEN' ELSE state END,lot,
             concat('仓内作业 · ',box,' / ',slot,' · ',CASE WHEN state='PENDING' AND created<=now()-interval '24 hours'
-                THEN '申请已过期，需驳回重提' WHEN state='PENDING' THEN '等待人工复核' WHEN state='DONE' THEN '已过账' ELSE '已驳回' END), created
-        FROM wms_job WHERE tenant=:t AND warehouse=:w AND kind=:job
+                THEN '旧申请已过期，请撤回重提' WHEN state='PENDING' THEN '旧申请待撤回' WHEN state='DONE' THEN '已过账' ELSE '已撤回或驳回' END), created
+        FROM wms_job WHERE tenant=:t AND warehouse=:w AND kind=:job AND order_no IS NULL
         """;
 
     private static final String HOLDS = """
@@ -59,7 +59,7 @@ public class DocumentService {
         SELECT event_id,material,lot,occurred,kind,order_no,source_cell,target_cell,qty
         FROM wms_lot_event WHERE tenant=:t AND warehouse=:w
         UNION ALL
-        SELECT x.job::text,x.material,j.lot,x.posted,j.kind,x.job::text,
+        SELECT x.job::text,x.material,j.lot,x.posted,j.kind,coalesce(j.order_no,'TR-'||j.transfer_id,x.job::text),
             CASE WHEN j.kind<>'IN' THEN x.source_cell END,
             CASE WHEN j.kind='IN' THEN x.source_cell ELSE x.target_cell END,j.qty
         FROM wms_movement x JOIN wms_job j ON x.tenant=j.tenant AND x.warehouse=j.warehouse AND x.job=j.id
@@ -88,11 +88,11 @@ public class DocumentService {
         SELECT r.id::text doc,r.material,r.business_day AS day,r.qty planned,
                CASE WHEN o.status='DONE' THEN r.qty END actual,coalesce(o.status,r.status) state,'' lot,
                concat_ws(' · ',r.source_id||' → '||r.warehouse,
-                 CASE WHEN r.status='PENDING' AND r.business_day<current_date THEN '等待复核，已跨业务日，需重新核实申请'
-                      WHEN r.status='PENDING' THEN '仍在等待独立审批，尚未生成执行单'
+                 CASE WHEN r.status='PENDING' THEN '历史申请尚未生成执行单，请由申请人重新校验或撤销'
+                      WHEN r.status='CANCELLED' THEN '调拨已撤销'
                       WHEN r.status='REJECTED' THEN '申请已驳回'
-                      WHEN o.status='READY' THEN '已批准，待执行，未记录执行完成或具体阻塞原因'
-                      WHEN o.status='DONE' THEN '已完成'
+                      WHEN o.status='READY' THEN '待执行，请选择来源和目标箱格'
+                      WHEN o.status='DONE' THEN concat('已完成 ',o.executed_by,' ',o.executed_at)
                       WHEN o.request_id IS NULL THEN '缺少执行单，请核查'
                       ELSE '执行状态 '||o.status END,
                    nullif(r.remark,'')) evidence,r.created stamp
@@ -117,7 +117,7 @@ public class DocumentService {
             FROM wms_activity a LEFT JOIN wms_order_detail d USING(tenant,warehouse,kind,order_no,material)
             WHERE a.tenant=:t AND a.warehouse=:w AND a.kind='counting' AND a.completed_day IS NOT NULL AND a.expected<>a.actual
             UNION ALL
-            SELECT j.id::text,j.material,j.decided::date,j.before_qty,j.qty,j.lot,x.source_cell,
+            SELECT j.id::text,j.material,j.decided::date,j.before_qty,j.qty,j.lot,concat_ws(' · ',x.source_cell,j.posting_note),
                    NULL,NULL,j.decided::timestamptz FROM wms_job j JOIN wms_movement x
                    ON x.tenant=j.tenant AND x.warehouse=j.warehouse AND x.job=j.id
             WHERE j.tenant=:t AND j.warehouse=:w AND j.kind='COUNT' AND j.before_qty<>j.qty
@@ -186,7 +186,7 @@ public class DocumentService {
             case "shipments" -> "按单行独立测算，待发量对比当前可用量加本单有效预占，不承诺多单同时满足。";
             case "counts" -> "仅比对已完成盘点及同物料、同库位盘点时段内的出入流水，不能认定因果。";
             case "batches" -> "按已登记的事件和现存记录展示。快照不证明中间流转，缺失节点不推断。";
-            case "transferlog" -> "仅当前接收仓及有权查看的来源仓。审批通过不代表已经执行。";
+            case "transferlog" -> "仅当前接收仓及有权查看的来源仓。以两仓过账记录为准。";
             default -> "按有效预占明细核对，已释放数量不计入占用。";
         };
         if(kind.equals("holds") && args.containsKey("material")){

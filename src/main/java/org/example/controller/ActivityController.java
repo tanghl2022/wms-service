@@ -24,8 +24,9 @@ public class ActivityController {
             SELECT kind,COUNT(*),SUM(CASE WHEN completed_day IS NULL THEN 1 ELSE 0 END),
             SUM(CASE WHEN COALESCE(completed_day,?)>due_day THEN 1 ELSE 0 END),
             SUM(CASE WHEN completed_day IS NOT NULL AND actual<>expected THEN 1 ELSE 0 END),
-            SUM(expected),SUM(actual) FROM wms_activity
+            SUM(expected),SUM(actual) FROM wms_activity a
             WHERE tenant=? AND warehouse=? AND business_day BETWEEN ? AND ?
+            AND NOT EXISTS(SELECT FROM wms_order_detail d WHERE (d.tenant,d.warehouse,d.kind,d.order_no,d.material)=(a.tenant,a.warehouse,a.kind,a.order_no,a.material) AND d.cancelled_at IS NOT NULL)
             GROUP BY kind ORDER BY kind
             """,(r,i)->new Metric(r.getString(1),r.getLong(2),r.getLong(3),r.getLong(4),r.getLong(5),
                 r.getLong(6),r.getLong(7)),today,p.tenant(),warehouse,today.minusDays(29),today);

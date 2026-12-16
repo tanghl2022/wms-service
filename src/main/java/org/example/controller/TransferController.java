@@ -51,7 +51,7 @@ public class TransferController {
     @Transactional(isolation=Isolation.READ_COMMITTED)
     public void submit(@RequestHeader("Authorization") String auth,@RequestBody Request request) throws java.io.IOException {
         boolean create="create".equals(request.action());
-        var p=user(auth,create?"transfer:request":"transfer:approve");
+        var p=user(auth,"transfer:request");
         String t=p.tenant(),w=p.warehouse();
         // Serialize proposals across all destinations sharing the same donor stock.
         db.queryForObject("SELECT id FROM sys_tenant WHERE id=? FOR UPDATE",String.class,t);
@@ -67,31 +67,34 @@ public class TransferController {
                 return;
             }
         } else {
-            check("approve".equals(request.action()) || "reject".equals(request.action()));
-            check(request.remark()!=null && !request.remark().isBlank() && request.remark().length()<=500);
-            var rows=db.queryForList("SELECT * FROM wms_transfer_request WHERE tenant=? AND warehouse=? AND id=? FOR UPDATE",t,w,request.id());
-            check(rows.size()==1);
-            var row=rows.get(0);
-            check("PENDING".equals(row.get("status")) && !p.user().equalsIgnoreCase((String)row.get("requester")));
-            source=(String)row.get("source_id");
-            material=(String)row.get("material");
-            qty=((Number)row.get("qty")).intValue();
-            check(db.queryForObject("SELECT COUNT(*) FROM sys_user_role WHERE tenant=? AND user_id=? AND warehouse=? AND role_id=?",
-                Integer.class,t,p.user(),source,p.role())==1);
-            if(request.action().equals("reject")) {
-                db.update("UPDATE wms_transfer_request SET status='REJECTED',reviewer=?,remark=?,decided=CURRENT_TIMESTAMP WHERE id=?",
-                    p.user(),request.remark(),request.id());
+            check(Set.of("activate","cancel").contains(request.action()));
+            var row=db.queryForList("SELECT * FROM wms_transfer_request WHERE tenant=? AND warehouse=? AND requester=? AND id=? FOR UPDATE",t,w,p.user(),request.id());
+            check(row.size()==1);
+            var r=row.get(0);
+            source=(String)r.get("source_id");
+            material=(String)r.get("material");
+            qty=((Number)r.get("qty")).intValue();
+            if(request.action().equals("cancel")){
+                if("CANCELLED".equals(r.get("status"))) return;
+                if("APPROVED".equals(r.get("status")))
+                    check(db.update("UPDATE wms_transfer_order SET status='CANCELLED' WHERE request_id=? AND status='READY'",request.id())==1);
+                else check("PENDING".equals(r.get("status")));
+                db.update("UPDATE wms_transfer_request SET status='CANCELLED',decided=now() WHERE id=?",request.id());
                 return;
             }
-            check(LocalDate.now().toString().equals(row.get("business_day").toString()));
+            check("PENDING".equals(r.get("status")));
         }
+        check(source!=null && !source.equals(w) && db.queryForObject("""
+            SELECT count(*) FROM sys_user_role a JOIN sys_warehouse b ON b.tenant=a.tenant AND b.id=a.warehouse
+            WHERE a.tenant=? AND a.warehouse=? AND a.user_id=? AND a.role_id=? AND b.enabled
+            """,Integer.class,t,source,p.user(),p.role())==1);
         final String sku=material, donor=source;
         var plan=decisions.analyze(w).rows().stream().filter(r->r.code().equals(sku)).findFirst()
             .orElseThrow(()->new ResponseStatusException(HttpStatus.CONFLICT));
         long offered=plan.offers().stream().filter(r->r.warehouse().equals(donor)).mapToLong(DecisionService.Offer::quantity).sum();
         var active=db.queryForList("""
             SELECT warehouse,source_id,qty FROM wms_transfer_request WHERE tenant=? AND material=? AND id<>?
-            AND ((status='PENDING' AND business_day=?) OR status='APPROVED')
+            AND ((status='PENDING' AND business_day=?) OR (status='APPROVED' AND EXISTS(SELECT FROM wms_transfer_order o WHERE o.request_id=wms_transfer_request.id AND o.status='READY')))
             """,t,material,create?0:request.id(),LocalDate.now());
         long need=plan.gap();
         for(var row:active) {
@@ -99,15 +102,13 @@ public class TransferController {
             if(source.equals(row.get("source_id"))) offered-=((Number)row.get("qty")).intValue();
         }
         check(qty<=offered && qty<=need);
+        long id=request.id();
         if(create) {
-            db.update("""
-                INSERT INTO wms_transfer_request(tenant,warehouse,source_id,material,qty,requester,status,business_day,request_key)
-                VALUES(?,?,?,?,?,?,'PENDING',?,?)
-                """,t,w,source,material,qty,p.user(),LocalDate.now(),request.key());
-        } else {
-            db.update("UPDATE wms_transfer_request SET status='APPROVED',reviewer=?,remark=?,decided=CURRENT_TIMESTAMP WHERE id=?",
-                p.user(),request.remark(),request.id());
-            db.update("INSERT INTO wms_transfer_order(request_id,status) VALUES(?,'READY')",request.id());
-        }
+            id=db.queryForObject("""
+                INSERT INTO wms_transfer_request(tenant,warehouse,source_id,material,qty,requester,status,business_day,request_key,decided)
+                VALUES(?,?,?,?,?,?,'APPROVED',?,?,now()) RETURNING id
+                """,Long.class,t,w,source,material,qty,p.user(),LocalDate.now(),request.key());
+        } else db.update("UPDATE wms_transfer_request SET status='APPROVED',decided=now() WHERE id=?",id);
+        db.update("INSERT INTO wms_transfer_order(request_id,status) VALUES(?,'READY')",id);
     }
 }

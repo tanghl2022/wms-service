@@ -20,23 +20,23 @@ public class WorkbenchService {
         this.db=db;
         this.decisions=decisions;
     }
-    private static void check(boolean ok){
+    static void check(boolean ok){
         if(!ok) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
     }
-    private static void fresh(boolean ok){
+    static void fresh(boolean ok){
         if(!ok) throw new ResponseStatusException(HttpStatus.CONFLICT);
     }
-    private static String text(JsonNode n,String field,int limit){
+    static String text(JsonNode n,String field,int limit){
         String value=n.path(field).asText("").strip();
         check(n.path(field).isTextual() && !value.isBlank() && value.length()<=limit);
         return value;
     }
-    private static int number(JsonNode n,String field,int min){
+    static int number(JsonNode n,String field,int min){
         var value=n.path(field);
         check(value.isIntegralNumber() && value.canConvertToInt() && value.intValue()>=min);
         return value.intValue();
     }
-    private static UUID id(JsonNode n){
+    static UUID id(JsonNode n){
         try{return UUID.fromString(text(n,"id",36));}
         catch(IllegalArgumentException ex){throw new ResponseStatusException(HttpStatus.BAD_REQUEST);}
     }
@@ -63,9 +63,11 @@ public class WorkbenchService {
                 ORDER BY (state='PENDING') DESC,created DESC LIMIT 100
                 """,t,w,review,u);
         }
-        if(action.equals("approve") || action.equals("reject")){
-            p.require("posting:approve");
-            return decide(t,w,u,id(n),action.equals("approve"));
+        if(Set.of("execute","transferSlots").contains(action)) return transfer(action,n,p);
+        if(action.equals("withdraw")){
+            p.require("posting:request");
+            fresh(db.update("UPDATE wms_job SET state='REJECTED',decided=now() WHERE tenant=? AND warehouse=? AND creator=? AND id=? AND state='PENDING'",t,w,u,id(n))==1);
+            return Map.of("state","REJECTED");
         }
         if(action.equals("tasks")){
             return db.queryForList("""
@@ -92,12 +94,12 @@ public class WorkbenchService {
                     ORDER BY i.material_code,c.cell,s.box,s.slot LIMIT 101
                     """,t,w,filter,filter);
             }
-        var s=stock(t,w,m,Set.of("propose","track","close").contains(action));
+        var s=stock(t,w,m,Set.of("post","order","reserve","release","cancel","track","close").contains(action));
         int available=s.total-s.reserved-s.frozen;
         switch(action){
             case "ledger" -> {
                 var entries=db.queryForList("""
-                    SELECT x.*,j.kind,j.lot,j.box,j.slot,j.dest,j.dest_slot,j.qty,j.creator,j.reviewer
+                    SELECT x.*,j.kind,j.lot,j.box,j.slot,j.dest,j.dest_slot,j.qty,j.creator,j.reviewer,j.order_no,j.transfer_id,j.posting_note
                     FROM wms_movement x JOIN wms_job j ON x.tenant=j.tenant AND x.warehouse=j.warehouse AND x.job=j.id
                     WHERE x.tenant=? AND x.warehouse=? AND x.material=? ORDER BY posted DESC LIMIT 50
                     """,t,w,m);
@@ -106,8 +108,8 @@ public class WorkbenchService {
                     WHERE s.tenant=? AND s.warehouse=? AND s.material=? ORDER BY b.cell,s.box,s.slot LIMIT 100
                     """,t,w,m);
                 var issues=db.queryForList("""
-                    SELECT kind,order_no,due_day,expected,actual,completed_day FROM wms_activity
-                    WHERE tenant=? AND warehouse=? AND material=? AND business_day BETWEEN current_date-29 AND current_date
+                    SELECT kind,order_no,due_day,expected,actual,completed_day FROM wms_activity a
+                    WHERE NOT EXISTS(SELECT FROM wms_order_detail d WHERE (d.tenant,d.warehouse,d.kind,d.order_no,d.material)=(a.tenant,a.warehouse,a.kind,a.order_no,a.material) AND d.cancelled_at IS NOT NULL) AND tenant=? AND warehouse=? AND material=? AND business_day BETWEEN current_date-29 AND current_date
                     AND ((completed_day IS NULL AND due_day<current_date) OR (completed_day IS NOT NULL AND actual<>expected))
                     ORDER BY due_day DESC LIMIT 10
                     """,t,w,m);
@@ -115,7 +117,10 @@ public class WorkbenchService {
                 return Map.of("material",m,"stock",s,"available",available,"located",located,
                     "difference",s.total-located,"entries",entries,"slots",slots,"issues",issues);
             }
-            case "propose" -> {
+            case "order","reserve","release","cancel","lines" -> {
+                return new OrderLines(db,m).run(action,n,available,s.reserved);
+            }
+            case "post" -> {
                 p.require("posting:request");
                 String kind=text(n,"kind",12),box=text(n,"box",64),lot=text(n,"lot",128);
                 check(Set.of("IN","OUT","MOVE","COUNT").contains(kind));
@@ -124,25 +129,35 @@ public class WorkbenchService {
                 String dest=move?text(n,"dest",64):null;
                 Integer destSlot=move?number(n,"destSlot",1):null;
                 check(!move || !box.equals(dest) || slot!=destSlot);
+                check(n.path("confirmed").isBoolean() && n.path("confirmed").booleanValue());
+                String doc=n.path("orderNo").asText("").isBlank()?null:text(n,"orderNo",64);
+                check(doc==null || Set.of("IN","OUT").contains(kind));
+                String note=kind.equals("COUNT")?text(n,"note",400):null;
                 UUID key=id(n);
                 var prior=db.queryForList("SELECT * FROM wms_job WHERE tenant=? AND warehouse=? AND id=?",t,w,key);
                 if(!prior.isEmpty()){
                     var a=prior.get(0);
-                    fresh(u.equals(a.get("creator")) && m.equals(a.get("material")) && kind.equals(a.get("kind"))
+                    fresh("DONE".equals(a.get("state")) && Objects.equals(doc,a.get("order_no")) && Objects.equals(note,a.get("posting_note")) && u.equals(a.get("creator")) && m.equals(a.get("material")) && kind.equals(a.get("kind"))
                         && box.equals(a.get("box")) && lot.equals(a.get("lot")) && Objects.equals(slot,a.get("slot"))
                         && Objects.equals(qty,a.get("qty")) && Objects.equals(dest,a.get("dest")) && Objects.equals(destSlot,a.get("dest_slot")));
                     return a;
                 }
-                fresh(s.total==located(t,w,m));
+                fresh(s.version==number(n,"version",0) && s.total==located(t,w,m));
+                if(doc!=null){
+                    new OrderLines(db,m).run("post",n,available,s.reserved);
+                    s=stock(t,w,m,true);
+                    available=s.total-s.reserved-s.frozen;
+                }
                 var from=position(t,w,m,lot,box,slot);
                 if(move) position(t,w,m,lot,dest,destSlot);
                 int next=after(kind,from.qty,qty,available);
                 check((long)s.total+next-from.qty<=Integer.MAX_VALUE);
                 db.update("""
-                    INSERT INTO wms_job(tenant,warehouse,id,material,kind,box,slot,lot,qty,dest,dest_slot,creator,before_qty,version)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    """,t,w,key,m,kind,box,slot,lot,qty,dest,destSlot,u,from.qty,s.version);
-                return Map.of("id",key,"state","PENDING");
+                    INSERT INTO wms_job(tenant,warehouse,id,material,kind,box,slot,lot,qty,dest,dest_slot,creator,before_qty,version,order_no,posting_note)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,t,w,key,m,kind,box,slot,lot,qty,dest,destSlot,u,from.qty,s.version,doc,note);
+                post(t,w,u,key);
+                return Map.of("id",key,"state","DONE");
             }
             case "compare" -> {
                 fresh(s.total==located(t,w,m));
@@ -201,21 +216,62 @@ public class WorkbenchService {
             WHERE wms_box_slot.material=excluded.material AND wms_box_slot.lot=excluded.lot
             """,t,w,box,slot,m,lot,qty)==1);
     }
-    private Object decide(String t,String w,String u,UUID key,boolean approve){
-        var jobs=db.queryForList("SELECT *,created>now()-interval '24 hours' AS valid FROM wms_job WHERE tenant=? AND warehouse=? AND id=? FOR UPDATE",t,w,key);
-        check(jobs.size()==1);
-        var job=jobs.get(0);
-        if(u.equals(job.get("creator"))) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-        String state=approve?"DONE":"REJECTED";
-        if(!"PENDING".equals(job.get("state"))){
-            fresh(state.equals(job.get("state")) && u.equals(job.get("reviewer")));
-            return Map.of("state",state);
+    private Object transfer(String action,JsonNode n,AccessService.Profile p){
+        p.require("transfer:request");
+        String t=p.tenant(),w=p.warehouse(),u=p.user();
+        check(n.path("transferId").isIntegralNumber() && n.path("transferId").canConvertToLong());
+        long id=n.path("transferId").longValue();
+        var rows=db.queryForList("""
+            SELECT r.source_id,r.material,r.qty,o.status FROM wms_transfer_request r
+            JOIN wms_transfer_order o ON o.request_id=r.id
+            JOIN sys_user_role a ON a.tenant=r.tenant AND a.warehouse=r.source_id AND a.user_id=? AND a.role_id=?
+            JOIN sys_warehouse b ON b.tenant=a.tenant AND b.id=a.warehouse AND b.enabled
+            WHERE r.tenant=? AND r.warehouse=? AND r.requester=? AND r.id=? AND r.status='APPROVED'
+              AND r.warehouse<>r.source_id FOR UPDATE OF r,o
+            """,u,p.role(),t,w,u,id);
+        fresh(rows.size()==1);
+        var r=rows.get(0);
+        String source=(String)r.get("source_id"),m=(String)r.get("material");
+        int qty=((Number)r.get("qty")).intValue();
+        if("DONE".equals(r.get("status"))) return Map.of("state","DONE");
+        fresh("READY".equals(r.get("status")));
+        if(action.equals("transferSlots")){
+            return Map.of("sources",db.queryForList("""
+                SELECT box,slot,lot,qty FROM wms_box_slot WHERE tenant=? AND warehouse=? AND material=? AND qty>=?
+                ORDER BY box,slot
+                """,t,source,m,qty),"targets",db.queryForList("""
+                SELECT box FROM wms_box WHERE tenant=? AND warehouse=? ORDER BY box
+                """,String.class,t,w),"sourceVersion",stock(t,source,m,false).version,"version",stock(t,w,m,false).version);
         }
-        if(approve){
+        check(n.path("confirmed").isBoolean() && n.path("confirmed").booleanValue());
+        String lot=text(n,"lot",128);
+        for(String warehouse:new TreeSet<>(List.of(w,source))){
+            var s=stock(t,warehouse,m,true);
+            fresh(s.version==number(n,warehouse.equals(w)?"version":"sourceVersion",0));
+        }
+        transferLeg(t,source,u,m,"OUT",text(n,"box",64),number(n,"slot",1),lot,qty,id);
+        transferLeg(t,w,u,m,"IN",text(n,"dest",64),number(n,"destSlot",1),lot,qty,id);
+        fresh(db.update("UPDATE wms_transfer_order SET status='DONE',executed_at=now(),executed_by=? WHERE request_id=? AND status='READY'",u,id)==1);
+        return Map.of("state","DONE");
+    }
+
+    private void transferLeg(String t,String w,String u,String m,String kind,String box,int slot,String lot,int qty,long transfer){
+        var key=UUID.randomUUID();
+        var s=stock(t,w,m,true);
+        var from=position(t,w,m,lot,box,slot);
+        db.update("""
+            INSERT INTO wms_job(tenant,warehouse,id,material,kind,box,slot,lot,qty,creator,before_qty,version,transfer_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,t,w,key,m,kind,box,slot,lot,qty,u,from.qty,s.version,transfer);
+        post(t,w,u,key);
+    }
+
+    private void post(String t,String w,String u,UUID key){
+            var job=db.queryForMap("SELECT * FROM wms_job WHERE tenant=? AND warehouse=? AND id=? AND creator=? AND state='PENDING' FOR UPDATE",t,w,key,u);
             String kind=(String)job.get("kind"),m=(String)job.get("material"),lot=(String)job.get("lot"),box=(String)job.get("box");
             int slot=(int)job.get("slot"),qty=(int)job.get("qty");
             Stock s=stock(t,w,m,true);
-            fresh(Boolean.TRUE.equals(job.get("valid")) && s.version==(int)job.get("version") && s.total==located(t,w,m));
+            fresh(s.version==(int)job.get("version") && s.total==located(t,w,m));
             Position from=position(t,w,m,lot,box,slot);
             fresh(from.qty==(int)job.get("before_qty"));
             int next=after(kind,from.qty,qty,s.total-s.reserved-s.frozen);
@@ -242,11 +298,9 @@ public class WorkbenchService {
                 INSERT INTO wms_movement(tenant,warehouse,job,material,before_total,after_total,before_slot,after_slot,source_cell,target_cell)
                 VALUES(?,?,?,?,?,?,?,?,?,?)
                 """,t,w,key,m,s.total,total,from.qty,next,from.cell,target);
-        }
-        db.update("UPDATE wms_job SET state=?,reviewer=?,decided=now() WHERE tenant=? AND warehouse=? AND id=?",state,u,t,w,key);
-        return Map.of("state",state);
+            fresh(db.update("UPDATE wms_job SET state='DONE',decided=now() WHERE tenant=? AND warehouse=? AND id=? AND state='PENDING'",t,w,key)==1);
     }
-    private static BigDecimal fee(JsonNode n,String key){
+    static BigDecimal fee(JsonNode n,String key){
         var value=n.path(key);
         check(value.isNumber() && value.decimalValue().signum()>=0 && value.decimalValue().scale()<=2
             && value.decimalValue().compareTo(new BigDecimal("999999999"))<=0);
