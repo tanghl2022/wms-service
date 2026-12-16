@@ -16,7 +16,18 @@ public class DecisionService {
     }
     public record Offer(String warehouse,long quantity) {}
     public record Plan(String code,BigDecimal value,long gap,List<Offer> offers,long remaining,
-                       BigDecimal cost30,String category,Integer safety,Long safetyGap) {}
+                       BigDecimal cost30,String category,Integer safety,Long safetyGap,Scenarios scenarios) {}
+    public record Scenarios(long demand7,long noOrdersGap,long expeditedGap,long delayedGap,long delayedTransferGap) {}
+
+    public static Scenarios scenarios(Item i,List<Receipt> orders,long transfer) {
+        long demand=(7L*i.demand30()+29)/30;
+        long uncovered=Math.max(0,demand-i.available());
+        long incoming=orders.stream().mapToLong(Receipt::quantity).sum();
+        var late=orders.stream().map(r->new Receipt(r.orderNo(),r.day()+2,r.quantity(),true)).toList();
+        long delayed=risk(new Item(i.code(),i.available(),i.outbound30(),i.outboundCost30(),
+            i.stockValueSum30(),i.demand30(),i.lots(),late)).peakGap();
+        return new Scenarios(demand,uncovered,Math.max(0,uncovered-incoming),delayed,Math.max(0,delayed-transfer));
+    }
 
     public static Map<String,String> classify(List<Item> items) {
         var result=new HashMap<String,String>();
@@ -75,7 +86,8 @@ public class DecisionService {
         }
         var rows=new ArrayList<Plan>();
         for(var item:main.items()) {
-            long gap=risk(item).peakGap(), remaining=gap;
+            var baseline=risk(item);
+            long gap=baseline.peakGap(), remaining=gap;
             var offers=new ArrayList<Offer>();
             for(var entry:donors.entrySet()) {
                 long qty=Math.min(remaining,entry.getValue().getOrDefault(item.code(),0L));
@@ -86,7 +98,7 @@ public class DecisionService {
                 .reduce(BigDecimal.ZERO,BigDecimal::add);
             Integer floor=levels.get(item.code());
             rows.add(new Plan(item.code(),amount,gap,offers,remaining,item.outboundCost30(),classes.get(item.code()),
-                floor,floor==null?null:Math.max(0L,(long)floor-item.available())));
+                floor,floor==null?null:Math.max(0L,(long)floor-item.available()),scenarios(item,baseline.orders(),gap-remaining)));
         }
         return new Result(p.tenant(),target,main.day(),main.version(),rows,missing);
     }
