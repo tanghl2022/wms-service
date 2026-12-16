@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS wms_sop (
+ topic VARCHAR(64) NOT NULL, revision INT NOT NULL CHECK(revision>0),
+ title VARCHAR(200) NOT NULL, content VARCHAR(4000) NOT NULL,
+ published BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY(topic, revision)
+);

@@ -1,0 +1,4 @@
+org\example\controller\InventoryAnalysisController.class
+org\example\service\InventoryAnalysisService.class
+org\example\service\InventoryAnalysisService$InventoryRiskLevel.class
+org\example\service\InventoryAnalysisService$Assessment.class
