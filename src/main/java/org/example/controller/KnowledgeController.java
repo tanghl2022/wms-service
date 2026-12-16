@@ -6,7 +6,11 @@ import java.util.*;
 import org.example.service.AccessService;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.transaction.annotation.Transactional;
+import com.zaxxer.hikari.HikariDataSource;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import jakarta.annotation.PreDestroy;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -14,8 +18,34 @@ import org.springframework.web.server.ResponseStatusException;
 public class KnowledgeController {
     private final JdbcTemplate db;
     private final ObjectMapper json;
-    public KnowledgeController(JdbcTemplate db, ObjectMapper json) {
-        this.db=db;
+    private final JdbcTemplate business;
+    private final HikariDataSource pool;
+    private final TransactionTemplate transaction;
+
+    @PreDestroy
+    void close() {
+        if (pool != null) pool.close();
+    }
+
+    public KnowledgeController(JdbcTemplate business, ObjectMapper json,
+            @Value("${wms.kb.url:}") String url, @Value("${wms.kb.user:}") String user,
+            @Value("${wms.kb.password:}") String password) {
+        this.business = business;
+        if (url.isBlank()) {
+            pool = null;
+            db = business;
+        } else {
+            pool = new HikariDataSource();
+            pool.setJdbcUrl(url);
+            pool.setUsername(user);
+            pool.setPassword(password);
+            pool.setMaximumPoolSize(6);
+            pool.setConnectionTimeout(4000);
+            pool.setPoolName("knowledge");
+            db = new JdbcTemplate(pool);
+            db.queryForList("SELECT base_id FROM kb_base WHERE false");
+        }
+        transaction = new TransactionTemplate(new JdbcTransactionManager(Objects.requireNonNull(db.getDataSource())));
         this.json=json;
     }
 
@@ -29,8 +59,12 @@ public class KnowledgeController {
     }
 
     @PostMapping("/api/wms/knowledge/{action}")
-    @Transactional
+
     public Object run(@PathVariable String action, @RequestBody JsonNode data) {
+        return transaction.execute(status -> handle(action, data));
+    }
+
+    private Object handle(String action, JsonNode data) {
         var p=AccessService.current();
         p.require("inventory:read");
         var t=p.tenant();
@@ -79,12 +113,15 @@ public class KnowledgeController {
                         "matched",r.getLong(3),"hits",r.getLong(4)),t,w);
             }
             case "roles" -> {
-                return db.queryForList("SELECT id FROM sys_role WHERE tenant=? ORDER BY id",String.class,t);
+                return business.queryForList("SELECT id FROM sys_role WHERE tenant=? ORDER BY id",String.class,t);
             }
             case "bases" -> {
+                var grants = new HashMap<String,List<String>>();
+                db.query("SELECT base_id,role_id FROM kb_reader WHERE tenant=? AND warehouse=? ORDER BY role_id",
+                    r -> { grants.computeIfAbsent(r.getString(1), k -> new ArrayList<>()).add(r.getString(2)); },t,w);
                 return db.query("SELECT base_id,enabled FROM kb_base WHERE tenant=? AND warehouse=? ORDER BY base_id",
                     (r,i)->Map.of("base",r.getString(1),"enabled",r.getBoolean(2),"roles",
-                        db.queryForList("SELECT role_id FROM kb_reader WHERE tenant=? AND warehouse=? AND base_id=?",String.class,t,w,r.getString(1))),t,w);
+                        grants.getOrDefault(r.getString(1),List.of())),t,w);
             }
             case "corpus" -> {
                 return db.query("""
@@ -121,9 +158,9 @@ public class KnowledgeController {
             check(roles.isArray() && roles.size()<=200);
             db.update("DELETE FROM kb_reader WHERE tenant=? AND warehouse=? AND base_id=?",t,w,base);
             for(var role:roles) {
-                check(role.isTextual() && db.update("""
-                    INSERT INTO kb_reader SELECT tenant,?,?,id FROM sys_role WHERE tenant=? AND id=?
-                    """,w,base,t,role.asText())==1);
+                check(role.isTextual() && Boolean.TRUE.equals(business.queryForObject(
+                    "SELECT EXISTS(SELECT 1 FROM sys_role WHERE tenant=? AND id=?)", Boolean.class,t,role.asText())));
+                db.update("INSERT INTO kb_reader(tenant,warehouse,base_id,role_id) VALUES(?,?,?,?)",t,w,base,role.asText());
             }
             return Map.of("ok",true);
         }
