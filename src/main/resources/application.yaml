@@ -4,19 +4,15 @@ server:
 spring:
   application:
     name: wms-service
-
   datasource:
-    driver-class-name: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://192.168.2.4:3306/std_wms_ai?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
-    username: root
-    password: root
+    url: ${WMS_DB_URL:jdbc:postgresql://127.0.0.1:5432/std_wms_ai}
+    username: ${WMS_DB_USER:wms_java_login}
+    password: ${WMS_DB_PASSWORD:}
+  sql:
+    init:
+      mode: never
 
 mybatis-plus:
-  configuration:
-    # 开发阶段打印SQL，方便我们观察库存冻结到底执行了几次
-    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
-
   global-config:
     db-config:
-      # MySQL自增主键
       id-type: auto
