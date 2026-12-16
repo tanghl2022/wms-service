@@ -15,7 +15,34 @@ public class DecisionService {
         this.health=health;
     }
     public record Offer(String warehouse,long quantity) {}
-    public record Plan(String code,BigDecimal value,long gap,List<Offer> offers,long remaining) {}
+    public record Plan(String code,BigDecimal value,long gap,List<Offer> offers,long remaining,
+                       BigDecimal cost30,String category,Integer safety,Long safetyGap) {}
+
+    public static Map<String,String> classify(List<Item> items) {
+        var result=new HashMap<String,String>();
+        var ordered=items.stream().sorted(Comparator.comparing(Item::outboundCost30).reversed()).toList();
+        BigDecimal total=ordered.stream().map(Item::outboundCost30).reduce(BigDecimal.ZERO,BigDecimal::add);
+        BigDecimal cumulative=BigDecimal.ZERO,previous=null;
+        String category="";
+        for(Item item:ordered) {
+            BigDecimal cost=item.outboundCost30();
+            if(previous==null || previous.compareTo(cost)!=0) {
+                category=total.signum()==0?"N":cumulative.compareTo(total.multiply(new BigDecimal("0.80")))<0?"A":
+                    cumulative.compareTo(total.multiply(new BigDecimal("0.95")))<0?"B":"C";
+            }
+            result.put(item.code(),category);
+            previous=cost;
+            cumulative=cumulative.add(cost);
+        }
+        return result;
+    }
+
+    private Map<String,Integer> safety(String tenant,String warehouse,String day) {
+        var levels=new HashMap<String,Integer>();
+        db.query("SELECT material_code,safety_qty FROM wms_supply_plan WHERE tenant=? AND warehouse=? AND plan_date=?",
+            r->{levels.put(r.getString(1),r.getInt(2));},tenant,warehouse,java.sql.Date.valueOf(day));
+        return levels;
+    }
     public record Result(String tenant,String warehouse,String day,String version,List<Plan> rows,List<String> unavailable) {}
 
     public Result analyze(String target) throws java.io.IOException {
@@ -23,6 +50,8 @@ public class DecisionService {
         p.require("inventory:read");
         check(p.warehouse().equals(target));
         var main=health.snapshot(p.tenant(),target);
+        var classes=classify(main.items());
+        var levels=safety(p.tenant(),target,main.day());
         var sources=db.queryForList("""
             SELECT w.id FROM sys_user_role a JOIN sys_warehouse w ON w.tenant=a.tenant AND w.id=a.warehouse
             WHERE a.tenant=? AND a.user_id=? AND a.role_id=? AND w.enabled AND w.id<>? ORDER BY w.id
@@ -33,10 +62,11 @@ public class DecisionService {
             try {
                 var snapshot=health.snapshot(p.tenant(),source);
                 var supply=new HashMap<String,Long>();
+                var minimum=safety(p.tenant(),source,snapshot.day());
                 for(var item:snapshot.items()) {
                     var age=aging(item);
                     if(age.slowQty()>0 && item.demand30()==0)
-                        supply.put(item.code(),(long)Math.min(age.slowQty(),item.available()));
+                        supply.put(item.code(),(long)Math.min(age.slowQty(),Math.max(0,item.available()-minimum.getOrDefault(item.code(),0))));
                 }
                 donors.put(source,supply);
             } catch(java.io.IOException | IllegalArgumentException | ArithmeticException e) {
@@ -54,7 +84,9 @@ public class DecisionService {
             }
             var amount=item.lots().stream().map(l->l.unitCost().multiply(BigDecimal.valueOf(l.quantity())))
                 .reduce(BigDecimal.ZERO,BigDecimal::add);
-            rows.add(new Plan(item.code(),amount,gap,offers,remaining));
+            Integer floor=levels.get(item.code());
+            rows.add(new Plan(item.code(),amount,gap,offers,remaining,item.outboundCost30(),classes.get(item.code()),
+                floor,floor==null?null:Math.max(0L,(long)floor-item.available())));
         }
         return new Result(p.tenant(),target,main.day(),main.version(),rows,missing);
     }

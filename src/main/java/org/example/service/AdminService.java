@@ -90,7 +90,7 @@ public class AdminService {
         db.update("INSERT INTO sys_tenant_menu SELECT ?,code FROM sys_menu WHERE enabled AND (? OR permission_code NOT LIKE 'platform:%')",tenant,platform);
         db.update("""
             INSERT INTO sys_role_menu SELECT ?,?,code FROM sys_menu WHERE enabled AND
-            (permission_code IN ('inventory:read','profile:read') OR permission_code LIKE 'admin:%'
+            (permission_code IN ('inventory:read','profile:read','transfer:request','transfer:approve') OR permission_code LIKE 'admin:%'
              OR (? AND permission_code LIKE 'platform:%'))
             """,tenant,role,platform);
         accounts.password(tenant,user,password);

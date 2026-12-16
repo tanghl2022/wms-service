@@ -35,8 +35,35 @@ public class KnowledgeController {
         p.require("inventory:read");
         var t=p.tenant();
         var w=p.warehouse();
-        if (!Set.of("corpus","record").contains(action)) p.require("admin:knowledge");
+        if (Set.of("policies","configure","scores","evaluate").contains(action)) p.require("admin:ai");
+        else if (!Set.of("corpus","record","policy").contains(action)) p.require("admin:knowledge");
         switch (action) {
+            case "configure" -> {
+                String model=data.path("model").asText(""), guidance=data.path("guidance").asText("").strip();
+                check(model.matches("[A-Za-z0-9_./:-]{1,128}") && guidance.length()<=800);
+                db.update("INSERT INTO kb_assistant_policy(tenant,warehouse,model_id,guidance,author) VALUES(?,?,?,?,?)",
+                    t,w,model,guidance,p.user());
+                return Map.of("ok",true);
+            }
+            case "policies","policy" -> {
+                return db.query("""
+                    SELECT id,model_id,guidance,author,created FROM kb_assistant_policy
+                    WHERE tenant=? AND warehouse=? ORDER BY id DESC LIMIT ?
+                    """,(r,i)->Map.of("id",r.getLong(1),"model",r.getString(2),"guidance",r.getString(3),
+                    "author",r.getString(4),"created",r.getString(5)),t,w,action.equals("policy")?1:15);
+            }
+            case "evaluate" -> {
+                int count=data.path("count").asInt(), hits=data.path("hits").asInt(-1);
+                check(count>0 && count<=30 && hits>=0 && hits<=count);
+                db.update("INSERT INTO kb_evaluation(tenant,warehouse,author,case_count,matched) VALUES(?,?,?,?,?)",t,w,p.user(),count,hits);
+                return Map.of("ok",true);
+            }
+            case "scores" -> {
+                return db.query("""
+                    SELECT created,author,case_count,matched FROM kb_evaluation
+                    WHERE tenant=? AND warehouse=? ORDER BY id DESC LIMIT 15
+                    """,(r,i)->Map.of("time",r.getString(1),"author",r.getString(2),"count",r.getInt(3),"hits",r.getInt(4)),t,w);
+            }
             case "record" -> {
                 var kind=data.path("kind").asText();
                 int hits=data.path("hits").asInt(-1);
@@ -61,13 +88,15 @@ public class KnowledgeController {
             }
             case "corpus" -> {
                 return db.query("""
-                    SELECT v.base_id,title,rev,body FROM kb_version v JOIN kb_base b
+                    SELECT v.base_id,v.title,v.rev,v.body,e.vectors FROM kb_version v JOIN kb_base b
                     ON b.tenant=v.tenant AND b.warehouse=v.warehouse AND b.base_id=v.base_id
+                    LEFT JOIN kb_vector_index e ON e.tenant=v.tenant AND e.warehouse=v.warehouse AND e.base_id=v.base_id
+                    AND e.title=v.title AND e.rev=v.rev AND e.encoder_id=?
                     WHERE v.tenant=? AND v.warehouse=? AND b.enabled AND state='live'
                     AND (?='' OR v.base_id=?)
                     AND ( ? OR NOT EXISTS(SELECT 1 FROM kb_reader k WHERE k.tenant=v.tenant AND k.warehouse=v.warehouse AND k.base_id=v.base_id)
                     OR EXISTS(SELECT 1 FROM kb_reader k WHERE k.tenant=v.tenant AND k.warehouse=v.warehouse AND k.base_id=v.base_id AND k.role_id=?))
-                    ORDER BY v.base_id,title
+                    ORDER BY v.base_id,v.title
                     """,(r,i)->{
                         var chunks=json.createArrayNode();
                         int n=0;
@@ -75,8 +104,9 @@ public class KnowledgeController {
                             n++;
                             if(c.path("enabled").asBoolean()) chunks.add(mapChunk(c,n));
                         }
-                        return Map.of("base",r.getString(1),"title",r.getString(2),"rev",r.getInt(3),"chunks",chunks);
-                    },t,w,data.path("base").asText(""),data.path("base").asText(""),p.permissions().contains("admin:knowledge"),p.role());
+                        return Map.of("base",r.getString(1),"title",r.getString(2),"rev",r.getInt(3),"chunks",chunks,
+                                "vectors",r.getString(5)==null?json.createArrayNode():parse(r.getString(5)));
+                    },data.path("encoder").asText(""),t,w,data.path("base").asText(""),data.path("base").asText(""),p.permissions().contains("admin:knowledge"),p.role());
             }
         }
         String base=data.path("base").asText("").strip();
@@ -128,6 +158,17 @@ public class KnowledgeController {
         check(rows.size()==1);
         var chunks=parse(rows.get(0));
         switch(action) {
+            case "index" -> {
+                String encoder=data.path("encoder").asText("");
+                JsonNode vectors=data.path("vectors");
+                check(encoder.matches("[0-9a-f]{64}") && vectors.isArray() &&
+                    vectors.size()==chunks.findValues("enabled").stream().filter(JsonNode::asBoolean).count());
+                for(var vector:vectors) check(vector.isTextual() && vector.asText().length()<=24000);
+                check(db.queryForObject("SELECT count(*) FROM kb_version"+target+" AND state='live'",Integer.class,t,w,base,title,rev)==1);
+                db.update("DELETE FROM kb_vector_index"+target+" AND encoder_id=?",t,w,base,title,rev,encoder);
+                db.update("INSERT INTO kb_vector_index VALUES(?,?,?,?,?,?,?)",t,w,base,title,rev,encoder,vectors.toString());
+                return Map.of("ok",true);
+            }
             case "chunks" -> { return chunks; }
             case "edit" -> {
                 int index=data.path("index").asInt(-1);

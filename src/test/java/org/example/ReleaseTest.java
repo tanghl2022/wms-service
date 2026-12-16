@@ -14,9 +14,26 @@ import static org.junit.jupiter.api.Assertions.*;
 
 public class ReleaseTest {
     public static void main(String[] args) {
+        new ReleaseTest().classification();
         new ReleaseTest().healthBoundaries();
         new ReleaseTest().release();
         System.out.println("Release checks passed");
+    }
+
+    private org.example.service.InventoryHealth.Item item(String name,int cost) {
+        return new org.example.service.InventoryHealth.Item(name,0,0,java.math.BigDecimal.valueOf(cost),
+            java.math.BigDecimal.ZERO,0,java.util.List.of(),java.util.List.of());
+    }
+
+    @Test
+    void classification() {
+        var grades=org.example.service.DecisionService.classify(java.util.List.of(
+            item("1",80),item("2",15),item("3",5)));
+        assertEquals(java.util.Map.of("1","A","2","B","3","C"),grades);
+        var tied=org.example.service.DecisionService.classify(java.util.List.of(
+            item("1",75),item("2",10),item("3",10),item("4",5)));
+        assertEquals("A",tied.get("3"));
+        assertEquals("N",org.example.service.DecisionService.classify(java.util.List.of(item("1",0))).get("1"));
     }
 
     @Test
@@ -58,7 +75,7 @@ public class ReleaseTest {
                 "--spring.datasource.driver-class-name=org.h2.Driver",
                 "--spring.sql.init.mode=always",
                 "--wms.advice.token=isolated",
-                "--spring.sql.init.schema-locations=classpath:db/release/V6_fresh.sql,classpath:db/release/V7_admin.sql,classpath:db/release/V8_knowledge.sql,classpath:db/release/V9_health.sql,classpath:db/release/V10_history.sql,classpath:db/release/V11_knowledge_access.sql,classpath:db/release/V14_operations.sql",
+                "--spring.sql.init.schema-locations=classpath:db/release/V6_fresh.sql,classpath:db/release/V7_admin.sql,classpath:db/release/V8_knowledge.sql,classpath:db/release/V9_health.sql,classpath:db/release/V10_history.sql,classpath:db/release/V11_knowledge_access.sql,classpath:db/release/V14_operations.sql,classpath:db/release/V19_ai.sql,classpath:db/release/V24_business.sql",
                 "--wms.tenant=T","--wms.warehouse=W","--wms.proposal.key="+"x".repeat(32),
                 "--logging.level.root=WARN")) {
             var db = ctx.getBean(JdbcTemplate.class);
