@@ -69,6 +69,8 @@ public class KnowledgeController {
         p.require("inventory:read");
         var t=p.tenant();
         var w=p.warehouse();
+        if(Set.of("vector-status","vector-pending","vector-write","hybrid").contains(action))
+            return new KnowledgeVectors(db).handle(action,data,p);
         if (Set.of("policies","configure","scores","evaluate").contains(action)) p.require("admin:ai");
         else if (!Set.of("corpus","record","policy").contains(action)) p.require("admin:knowledge");
         switch (action) {
