@@ -15,8 +15,16 @@ final class KnowledgeChecks {
         var req=json.createObjectNode().put("base","制度").put("title","复核").put("rev",1);
         req.putArray("chunks").addObject().put("text","复核").put("enabled",true).put("page",1);
         access.enter("demo7","A","root","platform");
+        var sql=ctx.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        sql.execute("CREATE TABLE IF NOT EXISTS kb_strategy(tenant varchar,warehouse varchar,base_id varchar,name varchar,config text)");
+        sql.execute("CREATE TABLE IF NOT EXISTS kb_source(tenant varchar,warehouse varchar,base_id varchar,title varchar,rev int,config text,pages text)");
         kb.run("create",req);
+        req.put("name","默认").putObject("config").put("mode","heading");
+        kb.run("save-strategy",req);
+        assertTrue(kb.run("strategies",req).toString().contains("heading"));
+        req.putArray("pages").add("原始内容");
         kb.run("upload",req);
+        assertTrue(kb.run("source",req).toString().contains("原始内容"));
         assertEquals("[]",kb.run("corpus",req).toString());
         kb.run("publish",req);
         req.put("index",0).put("text","修改").put("enabled",true);

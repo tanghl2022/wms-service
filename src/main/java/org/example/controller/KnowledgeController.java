@@ -153,6 +153,18 @@ public class KnowledgeController {
             return Map.of("ok",true);
         }
         check(!db.queryForList("SELECT base_id FROM kb_base WHERE tenant=? AND warehouse=? AND base_id=? FOR UPDATE",t,w,base).isEmpty());
+        if(action.equals("strategies")){
+            return db.query("SELECT name,config FROM kb_strategy WHERE tenant=? AND warehouse=? AND base_id=? ORDER BY name",
+                (r,i)->Map.of("name",r.getString(1),"config",parse(r.getString(2))),t,w,base);
+        }
+        if(action.equals("save-strategy")){
+            String name=data.path("name").asText("").strip();
+            var config=data.path("config");
+            check(!name.isBlank() && name.length()<=64 && config.isObject() && config.toString().length()<4096);
+            db.update("DELETE FROM kb_strategy WHERE tenant=? AND warehouse=? AND base_id=? AND name=?",t,w,base,name);
+            db.update("INSERT INTO kb_strategy(tenant,warehouse,base_id,name,config) VALUES(?,?,?,?,?)",t,w,base,name,config.toString());
+            return Map.of("ok",true);
+        }
         if(action.equals("acl")) {
             var roles=data.path("roles");
             check(roles.isArray() && roles.size()<=200);
@@ -188,9 +200,22 @@ public class KnowledgeController {
             int rev=db.queryForObject("SELECT COALESCE(MAX(rev),0)+1 FROM kb_version"+scope,Integer.class,t,w,base,title);
             db.update("INSERT INTO kb_version(tenant,warehouse,base_id,title,rev,state,author,body) VALUES(?,?,?,?,?,'draft',?,?)",
                 t,w,base,title,rev,p.user(),chunks.toString());
+            if(data.has("pages")){
+                var pages=data.path("pages");
+                var config=data.path("config");
+                check(pages.isArray() && !pages.isEmpty() && pages.size()<=5000 && pages.toString().length()<=6000000
+                    && config.isObject() && config.toString().length()<4096);
+                for(var page:pages)check(page.isTextual());
+                db.update("INSERT INTO kb_source(tenant,warehouse,base_id,title,rev,config,pages) VALUES(?,?,?,?,?,?,?)",
+                    t,w,base,title,rev,config.toString(),pages.toString());
+            }
             return Map.of("rev",rev);
         }
         int rev=data.path("rev").asInt();
+        if(action.equals("source")){
+            return db.query("SELECT config,pages FROM kb_source"+target,
+                (r,i)->Map.of("config",parse(r.getString(1)),"pages",parse(r.getString(2))),t,w,base,title,rev);
+        }
         var rows=db.queryForList("SELECT body FROM kb_version"+target,String.class,t,w,base,title,rev);
         check(rows.size()==1);
         var chunks=parse(rows.get(0));
@@ -226,6 +251,6 @@ public class KnowledgeController {
     }
 
     private JsonNode mapChunk(JsonNode c,int n) {
-        return json.createObjectNode().put("seq",n).put("page",c.get("page").asInt()).put("text",c.get("text").asText());
+        return json.createObjectNode().put("seq",n).put("parent",c.path("parent").asInt()).put("section",c.path("section").asText("")).put("page",c.get("page").asInt()).put("text",c.get("text").asText());
     }
 }
