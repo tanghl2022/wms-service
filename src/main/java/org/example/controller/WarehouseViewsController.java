@@ -21,6 +21,21 @@ public class WarehouseViewsController {
                        @RequestParam(defaultValue="") String q,@RequestParam(defaultValue="1") int page){
         if(!auth.startsWith("Bearer ")) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
         var p=accounts.resolve(auth.substring(7));
+        return query(p,code,q,page,null);
+    }
+
+    @GetMapping("/api/wms/records/{code}")
+    public Object records(@RequestHeader("X-Wms-Session") String session,@PathVariable String code,
+                          @RequestParam String material,@RequestParam(defaultValue="1") int page){
+        // InventoryGuard has resolved the session into this request's profile.
+        if(!session.matches("ws_[a-f0-9]{64}")) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+        if(!Set.of("boxstock","lotstock","movements","freezes").contains(code)
+                || !material.matches("[A-Za-z0-9_-]{1,64}"))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        return query(AccessService.current(),code,"",page,material);
+    }
+
+    private Object query(AccessService.Profile p,String code,String q,int page,String material){
         p.require("inventory:read");
         if(p.menus().stream().noneMatch(m->m.code().equals(code))) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         if(page<1 || page>100000 || q.length()>128) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
@@ -94,6 +109,10 @@ public class WarehouseViewsController {
             default -> "1,2";
         };
         String filter=q.isBlank()?"":" WHERE strpos(lower(v::text),lower(:q))>0";
+        if(material!=null){
+            filter=" WHERE v.物料=:material";
+            args.put("material",material);
+        }
         var rows=db.queryForList("SELECT * FROM ("+sql+") v"+filter+" ORDER BY "+order+" LIMIT 21 OFFSET :offset",args);
         return Map.of("warehouse",p.warehouse(),"rows",rows.subList(0,Math.min(20,rows.size())),"more",rows.size()>20);
     }
