@@ -125,24 +125,33 @@ public class KnowledgeController {
             }
             case "corpus" -> {
                 return db.query("""
-                    SELECT v.base_id,v.title,v.rev,v.body,e.vectors FROM kb_version v JOIN kb_base b
+                    SELECT v.base_id,v.title,v.rev,c.chunk_id,c.seq,c.page_no,c.content,c.enabled,c.section_path,c.chunk_kind,c.parent_no,
+                        CASE WHEN row_number() OVER(PARTITION BY v.base_id,v.title,v.rev ORDER BY c.seq)=1 THEN e.vectors END AS vectors
+                    FROM kb_version v JOIN kb_base b
                     ON b.tenant=v.tenant AND b.warehouse=v.warehouse AND b.base_id=v.base_id
+                    JOIN kb_chunk c ON c.tenant=v.tenant AND c.warehouse=v.warehouse AND c.base_id=v.base_id
+                      AND c.title=v.title AND c.rev=v.rev AND c.enabled
                     LEFT JOIN kb_vector_index e ON e.tenant=v.tenant AND e.warehouse=v.warehouse AND e.base_id=v.base_id
                     AND e.title=v.title AND e.rev=v.rev AND e.encoder_id=?
                     WHERE v.tenant=? AND v.warehouse=? AND b.enabled AND state='live'
                     AND (?='' OR v.base_id=?)
                     AND ( ? OR NOT EXISTS(SELECT 1 FROM kb_reader k WHERE k.tenant=v.tenant AND k.warehouse=v.warehouse AND k.base_id=v.base_id)
                     OR EXISTS(SELECT 1 FROM kb_reader k WHERE k.tenant=v.tenant AND k.warehouse=v.warehouse AND k.base_id=v.base_id AND k.role_id=?))
-                    ORDER BY v.base_id,v.title
-                    """,(r,i)->{
-                        var chunks=json.createArrayNode();
-                        int n=0;
-                        for(var c:parse(r.getString(4))) {
-                            n++;
-                            if(c.path("enabled").asBoolean()) chunks.add(mapChunk(c,n));
+                    ORDER BY v.base_id,v.title,v.rev,c.seq
+                    """,r->{
+                        var docs=json.createArrayNode();
+                        com.fasterxml.jackson.databind.node.ObjectNode doc=null;
+                        while(r.next()){
+                            if(doc==null || !doc.path("base").asText().equals(r.getString(1))
+                                || !doc.path("title").asText().equals(r.getString(2)) || doc.path("rev").asInt()!=r.getInt(3)){
+                                doc=docs.addObject().put("base",r.getString(1)).put("title",r.getString(2)).put("rev",r.getInt(3));
+                                doc.putArray("chunks");
+                                String vectors=r.getString("vectors");
+                                doc.set("vectors",vectors==null?json.createArrayNode():parse(vectors));
+                            }
+                            ((com.fasterxml.jackson.databind.node.ArrayNode)doc.get("chunks")).add(chunk(r));
                         }
-                        return Map.of("base",r.getString(1),"title",r.getString(2),"rev",r.getInt(3),"chunks",chunks,
-                                "vectors",r.getString(5)==null?json.createArrayNode():parse(r.getString(5)));
+                        return docs;
                     },data.path("encoder").asText(""),t,w,data.path("base").asText(""),data.path("base").asText(""),p.permissions().contains("admin:knowledge"),p.role());
             }
         }
@@ -183,10 +192,12 @@ public class KnowledgeController {
         }
         if(action.equals("versions")) {
             return db.query("""
-                SELECT title,rev,state,author,created,body FROM kb_version
-                WHERE tenant=? AND warehouse=? AND base_id=? ORDER BY title,rev DESC
+                SELECT v.title,v.rev,v.state,v.author,v.created,
+                    (SELECT count(*) FROM kb_chunk c WHERE c.tenant=v.tenant AND c.warehouse=v.warehouse
+                      AND c.base_id=v.base_id AND c.title=v.title AND c.rev=v.rev)
+                FROM kb_version v WHERE tenant=? AND warehouse=? AND base_id=? ORDER BY title,rev DESC
                 """,(r,i)->Map.of("title",r.getString(1),"rev",r.getInt(2),"state",r.getString(3),
-                "author",r.getString(4),"created",r.getString(5),"count",parse(r.getString(6)).size()),t,w,base);
+                "author",r.getString(4),"created",r.getString(5),"count",r.getInt(6)),t,w,base);
         }
         String title=data.path("title").asText("").strip();
         check(!title.isBlank() && title.length()<=100);
@@ -198,8 +209,18 @@ public class KnowledgeController {
             for(var c:chunks) check(c.path("page").asInt()>0 && c.path("enabled").isBoolean()
                 && !c.path("text").asText("").isBlank() && c.path("text").asText().length()<=1000);
             int rev=db.queryForObject("SELECT COALESCE(MAX(rev),0)+1 FROM kb_version"+scope,Integer.class,t,w,base,title);
-            db.update("INSERT INTO kb_version(tenant,warehouse,base_id,title,rev,state,author,body) VALUES(?,?,?,?,?,'draft',?,?)",
-                t,w,base,title,rev,p.user(),chunks.toString());
+            db.update("INSERT INTO kb_version(tenant,warehouse,base_id,title,rev,state,author) VALUES(?,?,?,?,?,'draft',?)",
+                t,w,base,title,rev,p.user());
+            List<Object[]> batch=new ArrayList<>();
+            for(var c:chunks){
+                batch.add(new Object[]{t,w,base,title,rev,batch.size()+1,c.get("page").asInt(),c.get("text").asText(),
+                    c.get("enabled").asBoolean(),c.path("section").asText(null),c.path("kind").asText(null),
+                    c.hasNonNull("parent")?c.get("parent").asInt():null});
+            }
+            db.batchUpdate("""
+                INSERT INTO kb_chunk(tenant,warehouse,base_id,title,rev,seq,page_no,content,enabled,section_path,chunk_kind,parent_no)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """,batch);
             if(data.has("pages")){
                 var pages=data.path("pages");
                 var config=data.path("config");
@@ -216,31 +237,35 @@ public class KnowledgeController {
             return db.query("SELECT config,pages FROM kb_source"+target,
                 (r,i)->Map.of("config",parse(r.getString(1)),"pages",parse(r.getString(2))),t,w,base,title,rev);
         }
-        var rows=db.queryForList("SELECT body FROM kb_version"+target,String.class,t,w,base,title,rev);
-        check(rows.size()==1);
-        var chunks=parse(rows.get(0));
+        var states=db.queryForList("SELECT state FROM kb_version"+target,String.class,t,w,base,title,rev);
+        check(states.size()==1);
+        String enabledCount="SELECT COUNT(*) FROM kb_chunk"+target+" AND enabled";
         switch(action) {
             case "index" -> {
                 String encoder=data.path("encoder").asText("");
                 JsonNode vectors=data.path("vectors");
                 check(encoder.matches("[0-9a-f]{64}") && vectors.isArray() &&
-                    vectors.size()==chunks.findValues("enabled").stream().filter(JsonNode::asBoolean).count());
+                    vectors.size()==db.queryForObject(enabledCount,Integer.class,t,w,base,title,rev));
                 for(var vector:vectors) check(vector.isTextual() && vector.asText().length()<=24000);
                 check(db.queryForObject("SELECT count(*) FROM kb_version"+target+" AND state='live'",Integer.class,t,w,base,title,rev)==1);
                 db.update("DELETE FROM kb_vector_index"+target+" AND encoder_id=?",t,w,base,title,rev,encoder);
                 db.update("INSERT INTO kb_vector_index VALUES(?,?,?,?,?,?,?)",t,w,base,title,rev,encoder,vectors.toString());
                 return Map.of("ok",true);
             }
-            case "chunks" -> { return chunks; }
+            case "chunks" -> {
+                return db.query("SELECT * FROM kb_chunk"+target+" ORDER BY seq",(r,i)->chunk(r),t,w,base,title,rev);
+            }
             case "edit" -> {
                 int index=data.path("index").asInt(-1);
                 String text=data.path("text").asText("").strip();
-                check(chunks.has(index) && !text.isBlank() && text.length()<=1000 && data.path("enabled").isBoolean());
-                ((com.fasterxml.jackson.databind.node.ObjectNode)chunks.get(index)).put("text",text).put("enabled",data.get("enabled").asBoolean());
-                check(db.update("UPDATE kb_version SET body=?"+target+" AND state='draft'",chunks.toString(),t,w,base,title,rev)==1);
+                check("draft".equals(states.get(0)) && index>=0 && index<500 && !text.isBlank() && text.length()<=1000 && data.path("enabled").isBoolean());
+                long id=data.path("chunkId").asLong(-1);
+                check(!data.has("chunkId") || id>0);
+                check(db.update("UPDATE kb_chunk SET content=?,enabled=?"+target+" AND seq=? AND (?=-1 OR chunk_id=?)",
+                    text,data.get("enabled").asBoolean(),t,w,base,title,rev,index+1,id,id)==1);
             }
             case "publish" -> {
-                check(chunks.findValues("enabled").stream().anyMatch(x->x.asBoolean()));
+                check(db.queryForObject(enabledCount,Integer.class,t,w,base,title,rev)>0);
                 db.update("UPDATE kb_version SET state='archived'"+scope+" AND state='live'",t,w,base,title);
                 check(db.update("UPDATE kb_version SET state='live'"+target,t,w,base,title,rev)==1);
             }
@@ -250,7 +275,12 @@ public class KnowledgeController {
         return Map.of("ok",true);
     }
 
-    private JsonNode mapChunk(JsonNode c,int n) {
-        return json.createObjectNode().put("seq",n).put("parent",c.path("parent").asInt()).put("section",c.path("section").asText("")).put("page",c.get("page").asInt()).put("text",c.get("text").asText());
+    private JsonNode chunk(java.sql.ResultSet r) throws java.sql.SQLException {
+        var c=json.createObjectNode().put("chunkId",r.getString("chunk_id")).put("seq",r.getInt("seq"))
+            .put("page",r.getInt("page_no")).put("text",r.getString("content")).put("enabled",r.getBoolean("enabled"));
+        if(r.getString("section_path")!=null)c.put("section",r.getString("section_path"));
+        if(r.getString("chunk_kind")!=null)c.put("kind",r.getString("chunk_kind"));
+        if(r.getObject("parent_no")!=null)c.put("parent",r.getInt("parent_no"));
+        return c;
     }
 }
