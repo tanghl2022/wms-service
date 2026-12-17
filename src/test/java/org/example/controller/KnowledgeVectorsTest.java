@@ -35,6 +35,8 @@ class KnowledgeVectorsTest {
             String base=db.queryForObject("SELECT base_id FROM kb_version WHERE tenant='sim37' AND warehouse='WH001' AND state='live' ORDER BY rev DESC LIMIT 1",String.class);
             var q=json.createObjectNode().put("base",base).put("query","入库").put("encoder","a".repeat(64)).put("model","test");
             assertTrue(service.handle("vector-status",q,p).toString().contains("extension"));
+            q.put("publishedOnly",true);
+            json.valueToTree(service.handle("vector-pending",q,p)).forEach(r->assertTrue(r.path("published").asBoolean()));
             var row=json.valueToTree(service.handle("vector-pending",q,p)).get(0);
             assertNotNull(row);
             var item=q.putArray("items").addObject().put("id",row.get("id").asLong()).put("digest","stale");

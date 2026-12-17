@@ -57,13 +57,15 @@ final class KnowledgeVectors {
                 """,a);
         }
         check(!encoder.isEmpty());
+        a.put("publishedOnly",data.path("publishedOnly").asBoolean(false));
         if(action.equals("vector-pending")){
             boolean single=data.has("rev");
             if(single){a.put("title",data.path("title").asText());a.put("rev",data.path("rev").asInt());}
             return db.queryForList("""
-                SELECT c.chunk_id AS id,c.content AS text,md5(c.content) AS digest
+                SELECT c.chunk_id AS id,c.content AS text,md5(c.content) AS digest,(v.state='live' AND c.enabled) AS published
                 FROM kb_chunk c JOIN kb_version v USING(tenant,warehouse,base_id,title,rev)
                 WHERE c.tenant=:t AND c.warehouse=:w AND c.base_id=:base
+                  AND (NOT :publishedOnly OR (v.state='live' AND c.enabled))
                   AND NOT EXISTS(SELECT FROM kb_embedding e WHERE e.chunk_id=c.chunk_id AND e.encoder_id=:encoder)
                 """+(single?" AND c.title=:title AND c.rev=:rev ":" ")+
                 "ORDER BY (v.state='live' AND c.enabled) DESC,c.chunk_id LIMIT 8",a);
@@ -79,8 +81,10 @@ final class KnowledgeVectors {
             a.put("vec",vector(item.path("vector")));
             inserted+=db.update("""
                 WITH locked AS (
-                 SELECT chunk_id FROM kb_chunk WHERE tenant=:t AND warehouse=:w AND base_id=:base
-                 AND chunk_id=:id AND md5(content)=:digest FOR UPDATE
+                 SELECT c.chunk_id FROM kb_chunk c JOIN kb_version v USING(tenant,warehouse,base_id,title,rev)
+                 WHERE c.tenant=:t AND c.warehouse=:w AND c.base_id=:base
+                 AND c.chunk_id=:id AND md5(c.content)=:digest
+                 AND (NOT :publishedOnly OR (v.state='live' AND c.enabled)) FOR UPDATE OF c,v
                 )
                 INSERT INTO kb_embedding(chunk_id,encoder_id,model_name,embedding)
                 SELECT chunk_id,:encoder,:model,CAST(:vec AS vector) FROM locked ON CONFLICT DO NOTHING
