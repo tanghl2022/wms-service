@@ -48,7 +48,8 @@ public class DocumentService {
     private static final String HOLDS = """
         SELECT h.order_no doc,h.material,h.created::date AS day,a.expected planned,h.qty actual,
                CASE WHEN h.released IS NULL THEN 'HELD' ELSE 'RELEASED' END state,'' lot,
-               concat('订单计划 ',a.expected,' 件，已发 ',a.actual,' 件',
+               (h.released IS NULL AND a.completed_day IS NULL AND a.due_day<current_date) AS overdue,a.business_day AS order_day,
+               concat('应完成 ',a.due_day,CASE WHEN h.released IS NULL AND a.completed_day IS NULL AND a.due_day<current_date THEN '，订单超期' END,'，订单计划 ',a.expected,' 件，已发 ',a.actual,' 件',
                CASE WHEN h.released IS NOT NULL THEN '，释放于 '||h.released::text
                     WHEN a.completed_day IS NOT NULL THEN '，已完成仍有预占，请核实' ELSE '，有效预占' END) evidence,h.created stamp
         FROM wms_reservation h JOIN wms_activity a USING(tenant,warehouse,kind,order_no,material)
@@ -133,6 +134,37 @@ public class DocumentService {
     public record Query(String q,String doc,String material,String lot,String state,LocalDate from,LocalDate to,Integer page,Boolean asc) {}
     public record Page(String warehouse,LocalDate day,String summary,long total,List<Map<String,Object>> rows) {}
 
+    // What-if only. Today's own allocations cover that order before shared stock.
+    static String compare(long available,long overdue,long uncovered) {
+        if(available<0 || overdue<0 || uncovered<0) return "数据异常，暂停测算。";
+        long after=Math.addExact(available,overdue);
+        return "当前可用 "+available+" 件，今日业务日出库未被本单预占覆盖的需求 "+uncovered+" 件，当前缺口 "
+            +Math.max(0L,uncovered-available)+" 件。假设释放其他业务日超期订单预占 "+overdue+
+            " 件，可用变为 "+after+" 件，剩余缺口 "+Math.max(0L,uncovered-after)+
+            " 件。仅按数量模拟，未核对批次与拣货条件，原订单可能缺货，未执行释放。";
+    }
+
+    private String simulate(Map<String,Object> args) {
+        var rows=db.queryForList("""
+            WITH pending AS (
+              SELECT a.business_day,a.due_day,a.expected-a.actual AS demand,coalesce(h.qty,0) AS held
+              FROM wms_activity a
+              LEFT JOIN wms_order_detail d USING(tenant,warehouse,kind,order_no,material)
+              LEFT JOIN wms_reservation h ON h.tenant=a.tenant AND h.warehouse=a.warehouse AND h.kind=a.kind
+                AND h.order_no=a.order_no AND h.material=a.material AND h.released IS NULL
+              WHERE a.tenant=:t AND a.warehouse=:w AND a.material=:material AND a.kind='outbound'
+                AND a.completed_day IS NULL AND d.cancelled_at IS NULL
+                AND (a.business_day=current_date OR a.due_day<current_date)
+            )
+            SELECT coalesce(sum(held) FILTER(WHERE due_day<current_date AND business_day<>current_date),0) overdue,
+                   coalesce(sum(greatest(0,demand-held)) FILTER(WHERE business_day=current_date),0) uncovered
+            FROM pending
+            """,args);
+        var row=rows.get(0);
+        return compare(((Number)args.get("available")).longValue(),((Number)row.get("overdue")).longValue(),
+                       ((Number)row.get("uncovered")).longValue());
+    }
+
     @Transactional(readOnly=true,isolation=Isolation.REPEATABLE_READ)
     public Page search(String kind,Query query){
         var p=AccessService.current();
@@ -162,6 +194,9 @@ public class DocumentService {
         int page=query.page==null?1:query.page;
         if(page<1 || page>100000 || (query.from!=null && query.to!=null && query.from.isAfter(query.to)))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        boolean simulation=kind.equals("holds") && "SIMULATE".equals(query.state);
+        if(simulation && (query.material==null || query.material.isBlank() || query.from!=null || query.to!=null
+                || query.doc!=null || query.q!=null || query.lot!=null)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         StringBuilder where=new StringBuilder(" WHERE true");
         for(String key:List.of("q","doc","material","lot","state")){
             String v=switch(key){case "q"->query.q;case "doc"->query.doc;case "material"->query.material;case "lot"->query.lot;default->query.state;};
@@ -170,6 +205,8 @@ public class DocumentService {
             args.put(key,v.strip());
             if(key.equals("q")) where.append(" AND strpos(lower(concat_ws(' ',doc,material,lot)),lower(:q))>0");
             else if(key.equals("state") && v.equals("OUTSTANDING")) where.append(" AND state IN ('PENDING','APPROVED','READY')");
+            else if(simulation && key.equals("state")) where.append(" AND overdue IS TRUE AND order_day<>current_date");
+            else if(kind.equals("holds") && key.equals("state") && v.equals("OVERDUE")) where.append(" AND overdue IS TRUE");
             else if(key.equals("state") && v.equals("UNFINISHED")) where.append(" AND state IN ('OPEN','SHORT','UNKNOWN')");
             else where.append(" AND ").append(key).append("=:").append(key);
         }
@@ -191,19 +228,23 @@ public class DocumentService {
         };
         if(kind.equals("holds") && args.containsKey("material")){
             var inventory=db.queryForList("""
-                SELECT i.reserved_qty,coalesce(sum(h.qty),0) linked
+                SELECT i.reserved_qty,i.total_qty-i.reserved_qty-i.frozen_qty AS available,coalesce(sum(h.qty),0) linked
                 FROM wms_inventory i LEFT JOIN wms_reservation h
                   ON i.tenant=h.tenant AND i.warehouse=h.warehouse AND i.material_code=h.material AND h.released IS NULL
-                WHERE i.tenant=:t AND i.warehouse=:w AND i.material_code=:material GROUP BY i.reserved_qty
+                WHERE i.tenant=:t AND i.warehouse=:w AND i.material_code=:material GROUP BY i.reserved_qty,i.total_qty,i.frozen_qty
                 """,args);
             if(inventory.isEmpty()) summary="物料未建账，无法核对。";
             else {
                 long held=((Number)inventory.get(0).get("reserved_qty")).longValue();
                 long linked=((Number)inventory.get(0).get("linked")).longValue();
+                args.put("available",inventory.get(0).get("available"));
                 summary=args.get("material")+" 总账预占 "+held+" 件，全部有效订单明细 "+linked+" 件，差额 "+(held-linked)+" 件。"
                         +(held==linked?"":"明细与总账未对齐，不能推断缺失订单。");
+                if(simulation) summary+=held==linked?simulate(args):"暂停模拟。";
             }
         }
+        if(kind.equals("holds") && "OVERDUE".equals(args.get("state")))
+            summary+=" 筛选应完成日早于今天且未完成的有效预占，超期不代表允许释放。";
         return new Page(p.warehouse(),LocalDate.now(),summary,total,rows);
     }
 }

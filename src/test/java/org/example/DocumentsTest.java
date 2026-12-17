@@ -27,6 +27,12 @@ class DocumentsTest {
             assertTrue(docs.search("receipts",q).rows().toString().contains("质检"));
             assertTrue(docs.search("shipments",q).rows().toString().contains("缺口 13 件"));
             assertEquals(2,docs.search("holds",holds).total());
+            var simulation=docs.search("holds",new DocumentService.Query(null,null,"MAT002",null,"SIMULATE",null,null,1,null));
+            assertTrue(simulation.summary().contains("未执行释放"));
+            assertTrue(simulation.rows().stream().allMatch(r->"HELD".equals(r.get("state"))));
+            var overdue=docs.search("holds",new DocumentService.Query(null,null,"MAT002",null,"OVERDUE",null,null,1,null));
+            assertEquals(docs.search("holds",holds).rows().stream().filter(r->Boolean.TRUE.equals(r.get("overdue"))).count(),overdue.total());
+            assertTrue(overdue.rows().stream().allMatch(r->"HELD".equals(r.get("state")) && r.get("evidence").toString().contains("订单超期")));
             assertTrue(docs.search("holds",holds).summary().contains("差额 0 件"));
             assertTrue(docs.search("batches",q).rows().toString().contains("STAGE-01"));
             assertTrue(docs.search("transferlog",q).total()>0);
