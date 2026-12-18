@@ -69,6 +69,8 @@ public class KnowledgeController {
         p.require("inventory:read");
         var t=p.tenant();
         var w=p.warehouse();
+        if (action.equals("reference"))
+            return new KnowledgeReference(db,json).read(data,t,w,p.role(),p.permissions().contains("admin:knowledge"));
         if(Set.of("vector-status","vector-pending","vector-write","hybrid").contains(action))
             return new KnowledgeVectors(db).handle(action,data,p);
         if (Set.of("policies","configure","scores","evaluate").contains(action)) p.require("admin:ai");
@@ -129,12 +131,14 @@ public class KnowledgeController {
             }
             case "corpus" -> {
                 return db.query("""
-                    SELECT v.base_id,v.title,v.rev,c.chunk_id,c.seq,c.page_no,c.content,c.enabled,c.section_path,c.chunk_kind,c.parent_no,
+                    SELECT v.base_id,v.title,v.rev,c.chunk_id,c.seq,c.page_no,c.content,c.enabled,c.section_path,c.chunk_kind,c.parent_no,s.original_name,
                         CASE WHEN row_number() OVER(PARTITION BY v.base_id,v.title,v.rev ORDER BY c.seq)=1 THEN e.vectors END AS vectors
                     FROM kb_version v JOIN kb_base b
                     ON b.tenant=v.tenant AND b.warehouse=v.warehouse AND b.base_id=v.base_id
                     JOIN kb_chunk c ON c.tenant=v.tenant AND c.warehouse=v.warehouse AND c.base_id=v.base_id
                       AND c.title=v.title AND c.rev=v.rev AND c.enabled
+                    LEFT JOIN kb_source s ON s.tenant=v.tenant AND s.warehouse=v.warehouse AND s.base_id=v.base_id
+                        AND s.title=v.title AND s.rev=v.rev
                     LEFT JOIN kb_vector_index e ON e.tenant=v.tenant AND e.warehouse=v.warehouse AND e.base_id=v.base_id
                     AND e.title=v.title AND e.rev=v.rev AND e.encoder_id=?
                     WHERE v.tenant=? AND v.warehouse=? AND b.enabled AND state='live'
@@ -149,6 +153,7 @@ public class KnowledgeController {
                             if(doc==null || !doc.path("base").asText().equals(r.getString(1))
                                 || !doc.path("title").asText().equals(r.getString(2)) || doc.path("rev").asInt()!=r.getInt(3)){
                                 doc=docs.addObject().put("base",r.getString(1)).put("title",r.getString(2)).put("rev",r.getInt(3));
+                                doc.put("filename",r.getString("original_name"));
                                 doc.putArray("chunks");
                                 String vectors=r.getString("vectors");
                                 doc.set("vectors",vectors==null?json.createArrayNode():parse(vectors));
@@ -233,6 +238,7 @@ public class KnowledgeController {
                 for(var page:pages)check(page.isTextual());
                 db.update("INSERT INTO kb_source(tenant,warehouse,base_id,title,rev,config,pages) VALUES(?,?,?,?,?,?,?)",
                     t,w,base,title,rev,config.toString(),pages.toString());
+                new KnowledgeReference(db,json).attach(data,t,w,base,title,rev);
             }
             return Map.of("rev",rev);
         }
@@ -267,6 +273,8 @@ public class KnowledgeController {
                 check(!data.has("chunkId") || id>0);
                 check(db.update("UPDATE kb_chunk SET content=?,enabled=?"+target+" AND seq=? AND (?=-1 OR chunk_id=?)",
                     text,data.get("enabled").asBoolean(),t,w,base,title,rev,index+1,id,id)==1);
+                // 编辑后的发布内容可能与原件不同，禁止通过原件绕过删改。
+                db.update("UPDATE kb_source SET original_name=NULL,original_base64=NULL"+target,t,w,base,title,rev);
             }
             case "publish" -> {
                 check(db.queryForObject(enabledCount,Integer.class,t,w,base,title,rev)>0);

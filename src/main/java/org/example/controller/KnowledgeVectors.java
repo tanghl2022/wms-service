@@ -128,6 +128,7 @@ final class KnowledgeVectors {
             SELECT chunk_id,sum(vote) AS rrf FROM votes GROUP BY chunk_id ORDER BY rrf DESC,chunk_id LIMIT 12
         )
         SELECT c.base_id AS base,c.title,c.rev,c.page_no AS page,c.seq,c.content AS text,h.rrf,
+            c.section_path AS section,c.chunk_id::text AS "chunkId",src.original_name AS filename,
             d.distance, l.score AS bm25,
             CASE WHEN c.parent_no>0 THEN (
                 SELECT string_agg(s.content,chr(10) ORDER BY s.seq)
@@ -135,6 +136,8 @@ final class KnowledgeVectors {
                 AND s.title=c.title AND s.rev=c.rev AND s.parent_no=c.parent_no AND s.enabled
             ) END AS context
         FROM top_hits h JOIN kb_chunk c USING(chunk_id) LEFT JOIN dense d USING(chunk_id) LEFT JOIN lexical l USING(chunk_id)
+        LEFT JOIN kb_source src ON src.tenant=c.tenant AND src.warehouse=c.warehouse AND src.base_id=c.base_id
+            AND src.title=c.title AND src.rev=c.rev
         ORDER BY h.rrf DESC,c.chunk_id
         """;
 }
