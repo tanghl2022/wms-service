@@ -72,7 +72,9 @@ public class KnowledgeController {
         if(Set.of("vector-status","vector-pending","vector-write","hybrid").contains(action))
             return new KnowledgeVectors(db).handle(action,data,p);
         if (Set.of("policies","configure","scores","evaluate").contains(action)) p.require("admin:ai");
-        else if (!Set.of("corpus","record","policy").contains(action)) p.require("admin:knowledge");
+        else if (!Set.of("corpus","record","policy","feedback").contains(action)) p.require("admin:knowledge");
+        if (Set.of("feedback","issues","resolve").contains(action))
+            return new KnowledgeFeedback(db).handle(action,data,t,w,p.user());
         switch (action) {
             case "configure" -> {
                 String model=data.path("model").asText(""), guidance=data.path("guidance").asText("").strip();
