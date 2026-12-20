@@ -9,6 +9,20 @@ import static org.example.service.InventoryHealth.*;
 
 @Service
 public class HealthData {
+    public enum Issue { HEALTH_MISSING, HEALTH_STALE, HEALTH_HISTORY, HEALTH_LOTS, HEALTH_MANIFEST }
+
+    /** 对外只暴露固定原因和本仓最近历史发布日期，不返回物料或底层异常。 */
+    public static final class Unavailable extends IllegalArgumentException {
+        public final Issue issue;
+        public final LocalDate lastDay;
+
+        Unavailable(Issue issue, LocalDate lastDay) {
+            super(issue.name());
+            this.issue=issue;
+            this.lastDay=lastDay;
+        }
+    }
+
     private final JdbcTemplate db;
     public HealthData(JdbcTemplate db) { this.db=db; }
 
@@ -18,7 +32,14 @@ public class HealthData {
             SELECT batch_id,material_count,order_count FROM wms_health_release
             WHERE tenant=? AND warehouse=? AND business_day=?
             """,tenant,warehouse,today);
-        check(batch.size()==1);
+        if(batch.isEmpty()) {
+            LocalDate last=db.queryForObject("""
+                SELECT max(business_day) FROM wms_health_release
+                WHERE tenant=? AND warehouse=? AND business_day<?
+                """,LocalDate.class,tenant,warehouse,today);
+            throw new Unavailable(last==null ? Issue.HEALTH_MISSING : Issue.HEALTH_STALE,last);
+        }
+        if(batch.size()!=1) throw new Unavailable(Issue.HEALTH_MANIFEST,null);
         var lots=new HashMap<String,List<Lot>>();
         var orders=new HashMap<String,List<Receipt>>();
         db.query("""
@@ -36,7 +57,8 @@ public class HealthData {
                 orders.computeIfAbsent(r.getString(1),k->new ArrayList<>()).add(new Receipt(r.getString(2),due,r.getInt(4),r.getBoolean(5)));
             },tenant,warehouse,today);
         var release=batch.get(0);
-        check(orders.values().stream().mapToInt(List::size).sum()==((Number)release.get("order_count")).intValue());
+        if(orders.values().stream().mapToInt(List::size).sum()!=((Number)release.get("order_count")).intValue())
+            throw new Unavailable(Issue.HEALTH_MANIFEST,null);
         var items=db.query("""
             SELECT i.material_code,i.total_qty,i.reserved_qty,i.frozen_qty,
               COUNT(d.business_day),SUM(d.outbound_qty),SUM(d.outbound_cost),SUM(d.stock_value),SUM(d.demand_qty)
@@ -47,14 +69,17 @@ public class HealthData {
             """,(r,n)->{
                 String code=r.getString(1);
                 var stock=lots.getOrDefault(code,List.of());
-                check(r.getInt(5)==30 && stock.stream().mapToLong(Lot::quantity).sum()==r.getInt(2));
+                if(r.getInt(5)!=30) throw new Unavailable(Issue.HEALTH_HISTORY,null);
+                if(stock.stream().mapToLong(Lot::quantity).sum()!=r.getInt(2))
+                    throw new Unavailable(Issue.HEALTH_LOTS,null);
                 var item=new Item(code,r.getInt(2)-r.getInt(3)-r.getInt(4),r.getBigDecimal(6).intValueExact(),
                     r.getBigDecimal(7),r.getBigDecimal(8),r.getBigDecimal(9).intValueExact(),stock,orders.getOrDefault(code,List.of()));
                 lots.remove(code);
                 orders.remove(code);
                 return item;
             },today.minusDays(29),today,tenant,warehouse);
-        check(items.size()==((Number)release.get("material_count")).intValue() && lots.isEmpty() && orders.isEmpty());
+        if(items.size()!=((Number)release.get("material_count")).intValue() || !lots.isEmpty() || !orders.isEmpty())
+            throw new Unavailable(Issue.HEALTH_MANIFEST,null);
         return new Snapshot(tenant,warehouse,today.toString(),(String)release.get("batch_id"),items);
     }
 }

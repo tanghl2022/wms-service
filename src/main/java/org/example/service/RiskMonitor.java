@@ -30,6 +30,9 @@ public class RiskMonitor {
             """,(r,n)->new String[]{r.getString(1),r.getString(2)});
         for(var scope:scopes) {
             try { refresh(scope[0],scope[1]); }
+            catch(HealthData.Unavailable ex) {
+                log.warn("Health scan skipped for {}/{} reason={} lastDay={}",scope[0],scope[1],ex.issue,ex.lastDay);
+            }
             catch(Exception ex) { log.warn("Health scan failed for {}/{} ({})",scope[0],scope[1],ex.getClass().getSimpleName()); }
         }
     }

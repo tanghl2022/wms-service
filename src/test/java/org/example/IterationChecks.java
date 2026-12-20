@@ -78,7 +78,13 @@ final class IterationChecks {
         String restored="Bearer "+account.change(other.substring(7),"A","platform").token();
         assertEquals(1,history.recent(restored).size());
         db.update("DELETE FROM wms_health_day WHERE tenant='demo7' AND warehouse='B' AND business_day=?",today);
-        assertThrows(IllegalArgumentException.class,()->data.load("demo7","B",today));
+        assertEquals(HealthData.Issue.HEALTH_HISTORY,
+            assertThrows(HealthData.Unavailable.class,()->data.load("demo7","B",today)).issue);
+        var stale=assertThrows(HealthData.Unavailable.class,()->data.load("demo7","B",today.plusDays(1)));
+        assertEquals(HealthData.Issue.HEALTH_STALE,stale.issue);
+        assertEquals(today,stale.lastDay);
+        assertEquals(HealthData.Issue.HEALTH_MISSING,
+            assertThrows(HealthData.Unavailable.class,()->data.load("other","B",today.plusDays(1))).issue);
         assertEquals(List.of("B"),new DecisionService(db,health).analyze("A").unavailable());
         benchmark(db,data,today);
     }

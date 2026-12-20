@@ -1,6 +1,7 @@
 package org.example.controller;
 
 import static org.example.service.AccessService.current;
+import org.example.service.HealthData;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -36,12 +37,22 @@ public class AdviceController {
         }
     }
 
+    /** 仅返回受控健康数据诊断，保留原 503 失败语义。 */
+    @ExceptionHandler(HealthData.Unavailable.class)
+    @ResponseStatus(HttpStatus.SERVICE_UNAVAILABLE)
+    public java.util.Map<String,String> unavailable(HealthData.Unavailable ex) {
+        if(ex.lastDay==null) return java.util.Map.of("error",ex.issue.name());
+        return java.util.Map.of("error",ex.issue.name(),"lastDay",ex.lastDay.toString());
+    }
+
     @GetMapping("/{kind:aging|shortage}/{warehouse}")
     public org.example.service.InventoryHealth.Report health(@PathVariable String kind, @PathVariable String warehouse,
             @RequestHeader(value="Authorization", defaultValue="") String authorization) {
         authorize(authorization);
         try {
             return health.query(warehouse, kind.equals("aging"));
+        } catch (HealthData.Unavailable ex) {
+            throw ex;
         } catch (java.io.IOException | IllegalArgumentException | ArithmeticException ex) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         }
