@@ -29,13 +29,24 @@ public class DocumentService {
                           ||' 件，本单预占 '||coalesce(h.qty,0)||' 件，缺口 '
                           ||greatest(0::bigint,a.expected::bigint-a.actual-(i.total_qty-i.reserved_qty-i.frozen_qty)-coalesce(h.qty,0))||' 件' END,
                    CASE WHEN d.cancelled_at IS NULL AND a.completed_day IS NULL AND a.due_day<current_date THEN '已超期' END,
-                   CASE WHEN d.cancelled_at IS NULL AND a.completed_day IS NULL THEN coalesce(nullif(d.blocker,''),'未登记其他阻塞原因') END) evidence,
+                   CASE WHEN d.cancelled_at IS NULL AND a.completed_day IS NULL THEN coalesce(nullif(d.blocker,''),'未登记其他阻塞原因') END,
+                   coalesce(link.info,'未查到关联仓内作业')) evidence,
                a.business_day::timestamptz stamp
         FROM wms_activity a
         LEFT JOIN wms_order_detail d USING(tenant,warehouse,kind,order_no,material)
         LEFT JOIN wms_inventory i ON i.tenant=a.tenant AND i.warehouse=a.warehouse AND i.material_code=a.material
         LEFT JOIN wms_reservation h ON h.tenant=a.tenant AND h.warehouse=a.warehouse AND h.kind=a.kind
              AND h.order_no=a.order_no AND h.material=a.material AND h.released IS NULL
+        -- 同一单行可分批作业。仅展示最近创建的一笔，避免重复计入单据总数。
+        LEFT JOIN LATERAL (
+            SELECT concat('关联仓内作业 ',count(*) OVER(),' 笔，最近创建 ',j.id,' ',
+                          CASE j.state WHEN 'DONE' THEN '已过账' WHEN 'PENDING' THEN '待处理'
+                               WHEN 'REJECTED' THEN '已驳回或撤回' ELSE j.state END) info
+            FROM wms_job j
+            WHERE j.tenant=a.tenant AND j.warehouse=a.warehouse AND j.kind=:job
+              AND j.order_no=a.order_no AND j.material=a.material
+            ORDER BY j.created DESC,j.id DESC LIMIT 1
+        ) link ON true
         WHERE a.tenant=:t AND a.warehouse=:w AND a.kind=:type
         UNION ALL
         SELECT coalesce('TR-'||transfer_id,id::text),material,created::date,qty,CASE WHEN state='DONE' THEN qty ELSE 0 END,

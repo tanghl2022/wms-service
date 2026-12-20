@@ -10,6 +10,45 @@ import org.springframework.web.server.ResponseStatusException;
 import static org.junit.jupiter.api.Assertions.*;
 
 class DocumentsTest {
+    /** 使用只读 CTE 样本验证单行关联，不改动业务表。 */
+    @Test @EnabledIfEnvironmentVariable(named="WMS_TEST_JAVA_PASSWORD",matches=".+")
+    void linkedJobs() {
+        var ds=new DriverManagerDataSource("jdbc:postgresql://127.0.0.1:5432/std_wms_ai",
+                "wms_java_login",System.getenv("WMS_TEST_JAVA_PASSWORD"));
+        var db=new JdbcTemplate(ds);
+        try {
+            new AccessService(db).enter("sim37","WH001","admin","platform");
+            var docs=new DocumentService(new NamedParameterJdbcTemplate(db) {
+                @Override public java.util.List<java.util.Map<String,Object>> queryForList(
+                        String sql, java.util.Map<String,?> args) {
+                    String fixture="""
+                        WITH wms_activity(tenant,warehouse,kind,order_no,material,business_day,expected,actual,due_day,completed_day) AS (
+                            VALUES ('sim37','WH001','inbound','A','M',current_date,4,2,current_date,NULL::date),
+                                           ('sim37','WH001','inbound','C','M',current_date,4,2,current_date,NULL::date)),
+                        wms_inventory AS (SELECT * FROM public.wms_inventory WHERE false),
+                        wms_order_detail AS (SELECT * FROM public.wms_order_detail WHERE false),
+                        wms_reservation AS (SELECT * FROM public.wms_reservation WHERE false),
+                        wms_job(tenant,warehouse,kind,order_no,material,id,created,state,transfer_id,qty,lot,box,slot) AS (
+                            SELECT t,w,k,o,m,gen_random_uuid(),now()+n*interval '1 second',s,NULL::bigint,1,'L','B',1 FROM (VALUES
+                            ('sim37','WH001','IN','A','M',1,'DONE'),('sim37','WH001','IN','A','M',2,'PENDING'),
+                            ('sim37','WH002','IN','A','M',3,'DONE'),('other','WH001','IN','A','M',4,'DONE'),
+                            ('sim37','WH001','OUT','A','M',5,'DONE'),('sim37','WH001','IN','A','X',6,'DONE'),
+                            ('sim37','WH001','IN','B','M',7,'DONE')) v(t,w,k,o,m,n,s)
+                        )
+                        """;
+                    return super.queryForList(fixture+sql,args);
+                }
+            });
+            var empty=new DocumentService.Query(null,"C",null,null,null,null,null,1,null);
+            assertTrue(docs.search("receipts",empty).rows().toString().contains("未查到关联仓内作业"));
+            var q=new DocumentService.Query(null,"A",null,null,null,null,null,1,null);
+            var page=docs.search("receipts",q);
+            assertEquals(1,page.total());
+            String evidence=page.rows().get(0).get("evidence").toString();
+            assertTrue(evidence.contains("关联仓内作业 2 笔") && evidence.endsWith("待处理"),evidence);
+        } finally { AccessService.clear(); }
+    }
+
     @Test void anonymousDenied(){
         AccessService.clear();
         assertEquals(403,assertThrows(ResponseStatusException.class,
