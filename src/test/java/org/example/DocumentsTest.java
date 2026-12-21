@@ -18,6 +18,30 @@ class DocumentsTest {
         var db=new JdbcTemplate(ds);
         try {
             new AccessService(db).enter("sim37","WH001","admin","platform");
+            // 以只读 CTE 检验租户、仓库、单号和敏感索引投影。
+            var handovers=new DocumentService(new NamedParameterJdbcTemplate(db) {
+                @Override public <T> T queryForObject(String sql,java.util.Map<String,?> args,Class<T> type) {
+                    return type.cast(Boolean.TRUE);
+                }
+                @Override public java.util.List<java.util.Map<String,Object>> queryForList(
+                        String sql, java.util.Map<String,?> args) {
+                    String fixture="""
+                        WITH sample AS (
+                            SELECT t tenant,w warehouse,o order_no,'M' material,'inbound' kind,'H1' record_no,
+                                now() transferred_at,'private' deliverer_ref,NULL::text receiver_ref,'secret' proof_ref
+                            FROM (VALUES ('sim37','WH001','A'),('other','WH001','A'),
+                                ('sim37','WH002','A'),('sim37','WH001','AA')) v(t,w,o))
+                        """;
+                    return super.queryForList(fixture+sql.replace("public.wms_handover","sample"),args);
+                }
+            });
+            var records=handovers.search("handovers",new DocumentService.Query(null,"A",null,null,null,null,null,1,null));
+            assertEquals(1,records.total());
+            String projection=records.rows().toString();
+            assertTrue(projection.contains("接收方未登记") && projection.contains("已登记凭证索引"));
+            assertFalse(projection.contains("private") || projection.contains("secret"));
+            assertThrows(ResponseStatusException.class,()->handovers.search("handovers",
+                new DocumentService.Query(null,null,null,null,null,null,null,1,null)));
             var jobs=new DocumentService(new NamedParameterJdbcTemplate(db) {
                 @Override public java.util.List<java.util.Map<String,Object>> queryForList(
                         String sql, java.util.Map<String,?> args) {

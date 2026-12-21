@@ -30,6 +30,17 @@ public class DocumentService {
         WHERE j.tenant=:t AND j.warehouse=:w AND (:reviewJobs OR j.creator=:actor)
         """;
 
+    // 仅返回双方和凭证的登记情况，原始索引不离开业务库。
+    private static final String HANDOVERS = """
+        SELECT order_no doc,material,transferred_at::date AS day,NULL::int planned,NULL::int actual,
+               kind state,'' lot,transferred_at stamp,
+               concat_ws(' · ','交接记录 '||record_no,'交接时间 '||transferred_at,
+                   CASE WHEN deliverer_ref IS NULL THEN '交出方未登记' ELSE '交出方已登记' END,
+                   CASE WHEN receiver_ref IS NULL THEN '接收方未登记' ELSE '接收方已登记' END,
+                   CASE WHEN proof_ref IS NULL THEN '缺少凭证索引' ELSE '已登记凭证索引' END) evidence
+        FROM public.wms_handover WHERE tenant=:t AND warehouse=:w
+        """;
+
     private static final String ORDERS = """
         SELECT a.order_no doc,a.material,a.business_day AS day,a.expected planned,a.actual actual,
                CASE WHEN d.cancelled_at IS NOT NULL THEN 'CANCELLED' WHEN a.completed_day IS NOT NULL THEN 'DONE'
@@ -210,6 +221,15 @@ public class DocumentService {
         boolean jobs="jobs".equals(kind);
         if(!jobs && query.jobId!=null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         String sql=switch(kind){
+            case "handovers" -> {
+                if(query.doc==null || query.doc.isBlank() || query.doc.length()>64
+                    || query.q!=null || query.material!=null || query.lot!=null || query.state!=null
+                    || query.from!=null || query.to!=null)
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+                if(!Boolean.TRUE.equals(db.queryForObject("SELECT to_regclass('public.wms_handover') IS NOT NULL",
+                        args,Boolean.class))) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+                yield HANDOVERS;
+            }
             case "jobs" -> {
                 args.put("reviewJobs",p.reviewJobs());
                 if(java.util.stream.Stream.of(query.q,query.doc,query.jobId).filter(Objects::nonNull).count()!=1
@@ -265,7 +285,8 @@ public class DocumentService {
         var rows=db.queryForList(base+" ORDER BY stamp "+(asc?"ASC":"DESC")+" NULLS LAST,doc,material,lot,evidence LIMIT 20 OFFSET :offset",args);
         long total=rows.isEmpty()?0:((Number)rows.get(0).get("matches")).longValue();
         String summary=switch(kind){
-            case "jobs" -> "按作业创建日期查询授权记录。过账流水不证明实物签收，未接入独立子任务和交接凭证。";
+            case "handovers" -> "按订单物料行核对。登记情况不证明凭证有效或实物已签收。";
+            case "jobs" -> "按作业创建日期查询授权记录。过账流水不证明实物签收，未接入独立子任务。交接记录请按单号另查。";
             case "receipts" -> "按业务日和订单物料行统计；超期不等于已查明原因。";
             case "shipments" -> "按单行独立测算，待发量对比当前可用量加本单有效预占，不承诺多单同时满足。";
             case "counts" -> "仅比对已完成盘点及同物料、同库位盘点时段内的出入流水，不能认定因果。";
