@@ -14,6 +14,22 @@ public class DocumentService {
 
     public DocumentService(NamedParameterJdbcTemplate db) { this.db=db; }
 
+    // 作业与过账流水分别取证，目标箱格不代表实物已移动。
+    private static final String JOBS = """
+        SELECT j.id::text doc,j.material,j.created::date AS day,j.qty planned,
+               CASE WHEN m.job IS NOT NULL THEN j.qty END actual,j.state,j.lot,
+               concat_ws(' · ',coalesce(j.order_no,'TR-'||j.transfer_id,'未关联单号'),
+                   CASE j.kind WHEN 'IN' THEN '入库' WHEN 'OUT' THEN '出库' WHEN 'MOVE' THEN '移库' ELSE '盘点' END,
+                   '创建 '||j.created,'箱格 '||j.box||'/'||j.slot,'目标 '||j.dest||'/'||j.dest_slot,
+                   '处理 '||j.decided,coalesce('过账 '||m.posted,'未查到过账流水'),
+                   '库位 '||m.source_cell||coalesce(' → '||m.target_cell,''),
+                   '箱格数量 '||m.before_slot||' → '||m.after_slot) evidence,
+               j.created stamp,j.order_no,j.box,j.dest
+        FROM wms_job j LEFT JOIN wms_movement m ON m.tenant=j.tenant AND m.warehouse=j.warehouse
+            AND m.job=j.id AND m.material=j.material
+        WHERE j.tenant=:t AND j.warehouse=:w AND (:reviewJobs OR j.creator=:actor)
+        """;
+
     private static final String ORDERS = """
         SELECT a.order_no doc,a.material,a.business_day AS day,a.expected planned,a.actual actual,
                CASE WHEN d.cancelled_at IS NOT NULL THEN 'CANCELLED' WHEN a.completed_day IS NOT NULL THEN 'DONE'
@@ -142,7 +158,11 @@ public class DocumentService {
         ) e ON true
         """;
 
-    public record Query(String q,String doc,String material,String lot,String state,LocalDate from,LocalDate to,Integer page,Boolean asc) {}
+    public record Query(String q,String doc,String material,String lot,String state,LocalDate from,LocalDate to,Integer page,Boolean asc,UUID jobId) {
+        public Query(String q,String doc,String material,String lot,String state,LocalDate from,LocalDate to,Integer page,Boolean asc) {
+            this(q,doc,material,lot,state,from,to,page,asc,null);
+        }
+    }
     public record Page(String warehouse,LocalDate day,String summary,long total,List<Map<String,Object>> rows) {}
 
     // What-if only. Today's own allocations cover that order before shared stock.
@@ -187,7 +207,16 @@ public class DocumentService {
         args.put("role",p.role());
         boolean review=p.permissions().contains("transfer:approve");
         args.put("review",review);
+        boolean jobs="jobs".equals(kind);
+        if(!jobs && query.jobId!=null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         String sql=switch(kind){
+            case "jobs" -> {
+                args.put("reviewJobs",p.reviewJobs());
+                if(java.util.stream.Stream.of(query.q,query.doc,query.jobId).filter(Objects::nonNull).count()!=1
+                    || (query.q!=null && query.q.isBlank()) || (query.doc!=null && query.doc.isBlank()))
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+                yield JOBS;
+            }
             case "receipts","shipments" -> {
                 args.put("type",kind.equals("receipts")?"inbound":"outbound");
                 args.put("job",kind.equals("receipts")?"IN":"OUT");
@@ -209,12 +238,18 @@ public class DocumentService {
         if(simulation && (query.material==null || query.material.isBlank() || query.from!=null || query.to!=null
                 || query.doc!=null || query.q!=null || query.lot!=null)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         StringBuilder where=new StringBuilder(" WHERE true");
+        if(query.jobId!=null) {
+            args.put("jobId",query.jobId.toString());
+            where.append(" AND doc=:jobId");
+        }
         for(String key:List.of("q","doc","material","lot","state")){
             String v=switch(key){case "q"->query.q;case "doc"->query.doc;case "material"->query.material;case "lot"->query.lot;default->query.state;};
             if(v==null || v.isBlank()) continue;
             if(v.length()>128) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
             args.put(key,v.strip());
-            if(key.equals("q")) where.append(" AND strpos(lower(concat_ws(' ',doc,material,lot)),lower(:q))>0");
+            if(jobs && key.equals("q")) where.append(" AND (box=:q OR dest=:q)");
+            else if(jobs && key.equals("doc")) where.append(" AND order_no=:doc");
+            else if(key.equals("q")) where.append(" AND strpos(lower(concat_ws(' ',doc,material,lot)),lower(:q))>0");
             else if(key.equals("state") && v.equals("OUTSTANDING")) where.append(" AND state IN ('PENDING','APPROVED','READY')");
             else if(simulation && key.equals("state")) where.append(" AND overdue IS TRUE AND order_day<>current_date");
             else if(kind.equals("holds") && key.equals("state") && v.equals("OVERDUE")) where.append(" AND overdue IS TRUE");
@@ -230,6 +265,7 @@ public class DocumentService {
         var rows=db.queryForList(base+" ORDER BY stamp "+(asc?"ASC":"DESC")+" NULLS LAST,doc,material,lot,evidence LIMIT 20 OFFSET :offset",args);
         long total=rows.isEmpty()?0:((Number)rows.get(0).get("matches")).longValue();
         String summary=switch(kind){
+            case "jobs" -> "按作业创建日期查询授权记录。过账流水不证明实物签收，未接入独立子任务和交接凭证。";
             case "receipts" -> "按业务日和订单物料行统计；超期不等于已查明原因。";
             case "shipments" -> "按单行独立测算，待发量对比当前可用量加本单有效预占，不承诺多单同时满足。";
             case "counts" -> "仅比对已完成盘点及同物料、同库位盘点时段内的出入流水，不能认定因果。";

@@ -18,6 +18,26 @@ class DocumentsTest {
         var db=new JdbcTemplate(ds);
         try {
             new AccessService(db).enter("sim37","WH001","admin","platform");
+            var jobs=new DocumentService(new NamedParameterJdbcTemplate(db) {
+                @Override public java.util.List<java.util.Map<String,Object>> queryForList(
+                        String sql, java.util.Map<String,?> args) {
+                    String fixture="""
+                        WITH wms_job AS (
+                            SELECT t tenant,w warehouse,gen_random_uuid() id,'M' material,now() created,1 qty,
+                                'PENDING' state,'L' lot,'A' order_no,NULL::bigint transfer_id,'IN' kind,
+                                'BX' box,1 slot,NULL::text dest,NULL::int dest_slot,NULL::timestamp decided,'admin' creator
+                            FROM (VALUES ('sim37','WH001'),('other','WH001'),('sim37','WH002')) v(t,w))
+                        """;
+                    return super.queryForList(fixture+sql,args);
+                }
+            });
+            var first=jobs.search("jobs",new DocumentService.Query(null,"A",null,null,null,null,null,1,null));
+            assertEquals(1,first.total());
+            assertTrue(first.rows().get(0).get("evidence").toString().contains("未查到过账流水"));
+            assertEquals(1,jobs.search("jobs",new DocumentService.Query("BX",null,null,null,null,null,null,1,null)).total());
+            assertEquals(0,jobs.search("jobs",new DocumentService.Query("B",null,null,null,null,null,null,1,null)).total());
+            assertThrows(ResponseStatusException.class,()->jobs.search("jobs",
+                new DocumentService.Query(null,null,null,null,null,null,null,1,null)));
             var docs=new DocumentService(new NamedParameterJdbcTemplate(db) {
                 @Override public java.util.List<java.util.Map<String,Object>> queryForList(
                         String sql, java.util.Map<String,?> args) {
@@ -47,6 +67,13 @@ class DocumentsTest {
             String evidence=page.rows().get(0).get("evidence").toString();
             assertTrue(evidence.contains("关联仓内作业 2 笔") && evidence.endsWith("待处理"),evidence);
         } finally { AccessService.clear(); }
+    }
+
+    @Test void jobScope() {
+        var profile=new AccessService.Profile("T","W","U","R","","","","",java.util.List.of(),java.util.Set.of("posting:request"));
+        assertFalse(profile.reviewJobs());
+        var denied=new AccessService.Profile("T","W","U","R","","","","",java.util.List.of(),java.util.Set.of("inventory:read"));
+        assertEquals(403,assertThrows(ResponseStatusException.class,denied::reviewJobs).getStatusCode().value());
     }
 
     @Test void anonymousDenied(){

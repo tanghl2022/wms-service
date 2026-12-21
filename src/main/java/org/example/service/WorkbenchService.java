@@ -56,8 +56,7 @@ public class WorkbenchService {
         p.require("inventory:read");
         String t=p.tenant(),w=p.warehouse(),u=p.user();
         if(action.equals("jobs")){
-            boolean review=p.permissions().contains("posting:approve");
-            if(!review) p.require("posting:request");
+            boolean review=p.reviewJobs();
             return db.queryForList("""
                 SELECT *,created<=now()-interval '24 hours' AS expired FROM wms_job WHERE tenant=? AND warehouse=? AND (? OR creator=?)
                 ORDER BY (state='PENDING') DESC,created DESC LIMIT 100

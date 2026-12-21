@@ -14,6 +14,13 @@ public class AccessService {
     public record Profile(String tenant, String warehouse, String user, String role, String tenantName,
                           String warehouseName, String userName, String roleName, List<Menu> menus,
                           Set<String> permissions) {
+        /** 作业复核人可看本仓，其余申请人限本人。调用方仍须校验库存读取权限。 */
+        public boolean reviewJobs() {
+            boolean review=permissions.contains("posting:approve");
+            if(!review) require("posting:request");
+            return review;
+        }
+
         public void require(String permission) {
             if (!permissions.contains(permission)) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         }
